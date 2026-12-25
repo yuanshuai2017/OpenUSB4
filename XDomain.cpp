@@ -500,31 +500,36 @@ void OpenUSB4::xdomainTimerFired() {
         }
     }
     // TX path watchdog (peer sleep/wake recovery): reclaim completed TX
-    // descriptors opportunistically; if descriptors stay uncompleted for
-    // ~1.5 s (peer asleep / stale XDomain path), rebuild the TBIP connection
-    // instead of leaving a half-dead "connected" link that drops TX silently.
+    // descriptors opportunistically. Under normal/iPerf stress the ring can be
+    // continuously non-empty, so "pending > 0" alone is NOT a stall:
+    // only rebuild if the TX consumer index has NOT advanced for several
+    // consecutive 300 ms ticks while descriptors remain pending.
     if (fNetRingStarted && fNetLock && !fSleeping) {
         IOLockLock(fNetLock);
         tbipReclaimTxLocked();
         uint32_t pendingTx = (static_cast<uint32_t>(fNetTxProd) + NET_TX_RING_SIZE - fNetTxCons) % NET_TX_RING_SIZE;
+        uint16_t consSnapshot = fNetTxCons;
         IOLockUnlock(fNetLock);
-        if (pendingTx > 0) {
-            if (++fTbipTxStallTicks >= 5) {
-                fTbipTxStallTicks = 0;
-                fTbipTxStallRebuilds++;
-                char td[80];
-                snprintf(td, sizeof(td), "stall pending=%u rebuild=%u",
-                         pendingTx, fTbipTxStallRebuilds);
-                setProperty("Stage7_TxPathRebuild", td);
-                LOG("TBIP: TX watchdog rebuilding connection (%s)", td);
-                fTbipStartLoginPending = true;
-                tbipTearDown(true);
-                if (fNetController && fNetController->isEnabled()) {
-                    tbipBeginLoginWhenReady();
-                }
-            }
-        } else {
+        if (pendingTx == 0) {
             fTbipTxStallTicks = 0;
+            fTbipTxWatchCons = consSnapshot;
+        } else if (consSnapshot != fTbipTxWatchCons) {
+            // Completions are advancing; this is normal in-flight traffic.
+            fTbipTxWatchCons = consSnapshot;
+            fTbipTxStallTicks = 0;
+        } else if (++fTbipTxStallTicks >= 10) { // ~3 s with zero TX progress
+            fTbipTxStallTicks = 0;
+            fTbipTxStallRebuilds++;
+            char td[96];
+            snprintf(td, sizeof(td), "stall pending=%u cons=%u rebuild=%u",
+                     pendingTx, (unsigned)consSnapshot, fTbipTxStallRebuilds);
+            setProperty("Stage7_TxPathRebuild", td);
+            LOG("TBIP: TX watchdog rebuilding connection (%s)", td);
+            fTbipStartLoginPending = true;
+            tbipTearDown(true);
+            if (fNetController && fNetController->isEnabled()) {
+                tbipBeginLoginWhenReady();
+            }
         }
     } else {
         fTbipTxStallTicks = 0;
@@ -1229,6 +1234,8 @@ bool OpenUSB4::tbipStartRings() {
     fNetRxHead = 0;
     fNetRxNext = 0;
     fNetFrameId = 0;
+    fTbipTxWatchCons = 0;
+    fTbipTxStallTicks = 0;
 
     // Linux tbnet_open(): tb_ring_throttling(tx/rx, TBNET_THROTTLING=128000ns)
     // -> REG_INT_THROTTLING_RATE + vector*4 = 128000/256 = 500 (0x1f4).
@@ -1373,6 +1380,7 @@ void OpenUSB4::tbipStopRings() {
     fNetRxHead = 0;
     fNetRxNext = 0;
     fTbipTxStallTicks = 0;
+    fTbipTxWatchCons = 0;
     // v0.9.60: retain the 4 DMA buffers for the next reconnect (see
     // tbipStartRings()); only drop software ring pointers here.
     fNetTxRing = nullptr;
@@ -2020,11 +2028,15 @@ void OpenUSB4::netPollThunk(OSObject *owner, IOTimerEventSource *sender) {
         return;
     }
     int frames = self->tbipPoll(64);
-    if (frames >= 64 && self->fNetPollTimer) {
-        // NAPI budget exhausted: keep RX interrupt masked and poll again
-        self->fNetPollTimer->setTimeoutMS(0);
-        return;
-    }
+    bool more = (frames >= 64);
+    // Linux NAPI keeps the interrupt masked while budget is exhausted and
+    // relies on the NAPI core to reschedule. Here the workloop timer is also
+    // the NAPI scheduler: returning early with RX still masked and relying on
+    // setTimeoutMS(0) from inside the timer callback can leave RX masked after
+    // a heavy burst (iPerf3 stress), so later single replies only get polled
+    // when a TX-completion interrupt happens to arrive (~1s ping interval).
+    // Always unmask RX before returning/scheduling; if budget was exhausted,
+    // re-poll once and re-arm the timer with RX already unmasked.
     if (self->fBar0Base) {
         uint32_t rxBit = self->fHopCount + NET_RX_RING_HOP;
         if (rxBit < 64) {
@@ -2032,16 +2044,13 @@ void OpenUSB4::netPollThunk(OSObject *owner, IOTimerEventSource *sender) {
             uint32_t m = self->readMMIO32(off);
             self->writeMMIO32(off, m | (1U << (rxBit % 32U)));
         }
-        // Lost-wakeup guard: a reply that completes after tbipPoll()'s last
-        // COMPLETED check but while the RX interrupt is still masked may not
-        // raise a new MSI when the mask is cleared (edge/latched notify on
-        // this NHI). It then sits in the RX ring until the next inbound
-        // packet wakes the ring (the classic ~1s ping latency). Re-poll once
-        // after unmasking to pick up anything that landed in that window.
         int frames2 = self->tbipPoll(64);
-        if (frames2 >= 64 && self->fNetPollTimer) {
-            self->fNetPollTimer->setTimeoutMS(0);
+        if (frames2 >= 64) {
+            more = true;
         }
+    }
+    if (more && self->fNetPollTimer) {
+        self->fNetPollTimer->setTimeoutMS(0);
     }
     (void)sender;
 }

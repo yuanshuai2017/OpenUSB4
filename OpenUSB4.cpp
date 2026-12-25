@@ -113,6 +113,7 @@ bool OpenUSB4::init(OSDictionary *dict) {
     fTbipPathTeardownFailed = false;
     fTbipTxStallTicks = 0;
     fTbipTxStallRebuilds = 0;
+    fTbipTxWatchCons = 0;
     fTbipLocalTxPath = 0;
     fTbipRemoteTxPath = 0;
     fTbipCmdId = 0;
@@ -4245,7 +4246,7 @@ void OpenUSB4::pollTimerFired(OSObject *owner, IOTimerEventSource *sender) {
 }
 
 bool OpenUSB4::start(IOService *provider) {
-    LOG("start: OpenUSB4 v0.9.62 (sleep/wake path rebuild: retry stale XDomain disconnect, clean ring stop, TX completion watchdog)");
+    LOG("start: OpenUSB4 v0.9.65 (always unmask RX IRQ in netPollThunk; fixes RX stall after iperf3 stress)");
 
     if (!super::start(provider)) {
         return false;

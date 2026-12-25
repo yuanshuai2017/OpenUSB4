@@ -206,6 +206,7 @@ private:
     bool     fTbipPathTeardownFailed;
     uint8_t  fTbipTxStallTicks;
     uint32_t fTbipTxStallRebuilds;
+    uint16_t fTbipTxWatchCons;
     uint32_t fTbipLocalTxPath;
     uint32_t fTbipRemoteTxPath;
     uint32_t fTbipCmdId;
