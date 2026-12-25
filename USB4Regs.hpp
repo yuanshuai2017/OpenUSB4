@@ -83,9 +83,21 @@ static inline const char *usb4LookupHostRouterName(uint16_t vendorId, uint16_t s
 #define NHI_CFG_VS_CAP_22           0xfc    // BIT(1) = FORCE_POWER, [31:24] = DMA_DELAY
 
 #define VS_CAP_9_FW_READY           (1U << 31)
+#define VS_CAP_18_DONE              (1U << 0)   // LC mailbox completion bit
+#define VS_CAP_19_VALID             (1U << 0)   // LC mailbox command valid bit
+#define VS_CAP_19_CMD_SHIFT         1
+#define VS_CAP_19_CMD_MASK          0xfeU       // GENMASK(7, 1)
 #define VS_CAP_22_FORCE_POWER       (1U << 1)
 #define VS_CAP_22_DMA_DELAY_SHIFT   24
 #define VS_CAP_22_DMA_DELAY_MASK    0xff000000U
+
+// Linux drivers/thunderbolt/nhi_regs.h: enum icl_lc_mailbox_cmd
+// Sent via VS_CAP_19/18 during S3 suspend so the LC firmware hands off its
+// state cleanly (Linux pci.c:icl_nhi_suspend_noirq()).
+#define ICL_LC_GO2SX                0x02U       // wakeup capable
+#define ICL_LC_GO2SX_NO_WAKE        0x03U       // not wakeup capable
+#define ICL_LC_PREPARE_FOR_RESET    0x21U
+#define ICL_LC_MAILBOX_TIMEOUT_MS   500U
 
 // USB4 Host Interface (NHI) BAR0 MMIO register offsets (Linux nhi_regs.h / USB4HI)
 #define NHI_REG_TX_RING_BASE        0x00000 // 16 bytes per ring
@@ -93,11 +105,22 @@ static inline const char *usb4LookupHostRouterName(uint16_t vendorId, uint16_t s
 #define NHI_REG_TX_OPTIONS_BASE     0x19800 // 32 bytes per ring
 #define NHI_REG_RX_OPTIONS_BASE     0x29800 // 32 bytes per ring
 #define NHI_REG_RING_NOTIFY_BASE    0x37800 // Clear-on-read notify status (TX, RX, RX-ovf)
+#define NHI_REG_RING_INT_CLEAR      0x37808 // Write ~0 to clear notify (non-auto-clear HW)
 #define NHI_REG_RING_INTERRUPT_BASE 0x38200 // Interrupt mask (TX[0..h-1], RX[h..2h-1])
-#define NHI_REG_INT_THROTTLING_RATE 0x38c00
+#define NHI_REG_INT_THROTTLING_RATE 0x38c00 // 256ns increments, indexed by vector
+#define NHI_REG_INT_VEC_ALLOC_BASE  0x38c40 // MSI-X vector allocation (4 bits per ring)
+#define NHI_REG_INT_VEC_ALLOC_BITS  4U
+#define NHI_REG_INT_VEC_ALLOC_REGS  (32U / NHI_REG_INT_VEC_ALLOC_BITS)
+#define NHI_REG_INT_VEC_ALLOC_MASK  0xfU
+// Linux nhi_regs.h: RING_INTERRUPT_REG_COUNT / RING_NOTIFY_REG_COUNT
+#define NHI_RING_INTERRUPT_REG_COUNT(h) (((31U + 2U * (h)) / 32U))
+#define NHI_RING_NOTIFY_REG_COUNT(h)    (((31U + 3U * (h)) / 32U))
+#define NHI_REG_INT_THROTTLING_RATE_INTERVAL_MASK 0xffffU
 #define NHI_REG_HOP_COUNT           0x39640 // [10:0] = hop/ring count, [23:16] = USB4HI version
 #define NHI_REG_DMA_MISC            0x39864 // BIT(2) = INT_AUTO_CLEAR
 #define NHI_REG_RESET               0x39898 // BIT(0) = HRR (USB4 v2+)
+#define NHI_REG_INMAIL_DATA         0x39900
+#define NHI_REG_INMAIL_CMD          0x39904 // BIT(31) = OP_REQUEST, BIT(30) = ERROR, [7:0] = cmd
 #define NHI_REG_OUTMAIL_CMD         0x3990c // [11:8] = OPMODE
 #define NHI_REG_FW_STS              0x39944 // BIT(31) = NVM_AUTH_DONE
 #define NHI_BAR0_MIN_LEN            0x39a00
@@ -108,6 +131,28 @@ static inline const char *usb4LookupHostRouterName(uint16_t vendorId, uint16_t s
 #define NHI_REG_FW_STS_ICM_EN_CPU   (1U << 2)
 #define NHI_REG_FW_STS_ICM_EN_INV   (1U << 1)
 #define NHI_REG_FW_STS_ICM_EN       (1U << 0)
+#define NHI_REG_INMAIL_OP_REQUEST   (1U << 31)
+#define NHI_REG_INMAIL_ERROR        (1U << 30)
+#define NHI_REG_INMAIL_CMD_MASK     0x000000ffU
+#define NHI_REG_DMA_MISC_INT_AUTO_CLEAR (1U << 2)
+
+// NHI mailbox commands (Linux enum nhi_mailbox_cmd / drivers/thunderbolt/nhi.h)
+#define NHI_MAILBOX_DRV_UNLOADS         0x07U
+#define NHI_MAILBOX_ALLOW_ALL_DEVS      0x23U
+#define NHI_FW_CM_MODE                  3U
+
+// Linux drivers/thunderbolt/icm.c: icm_reset_phy_port() / PHY_PORT_CS1.
+// Each physical Thunderbolt port has a pair of null ports (1,2) or (3,4).
+// Reading PHY_PORT_CS1 [29:26] gives the null-port link state; setting bit14
+// (LINK_DISABLE) forces a physical link retrain, which makes the ICM firmware
+// re-emit DEVICE_CONNECTED / XDOMAIN_CONNECTED for a cable already attached
+// before the driver loaded (cold boot with cable plugged in).
+#define PHY_PORT_CS1                    0x37U
+#define PHY_PORT_CS1_LINK_DISABLE       (1U << 14)
+#define PHY_PORT_CS1_LINK_STATE_MASK    (0xfU << 26)
+#define PHY_PORT_CS1_LINK_STATE_SHIFT   26
+#define TB_PORT_UP                      2U
+#define ICM_PHY_PORT_RESET_DELAY_US      50U
 
 // Ring option register flags
 #define NHI_RING_FLAG_ISOCH         (1U << 27)
@@ -174,14 +219,31 @@ static inline uint16_t nhiDescFlags(uint32_t meta)  { return static_cast<uint16_
 #define USB4_ADP_CS_4_TOTAL_MASK    0x3ff00000U
 #define USB4_ADP_CS_4_LCK           (1U << 31)
 
-// Lane Adapter Capability (Cap ID 0x01)
+// Lane Adapter Capability (Cap ID 0x01) - Linux tb_regs.h LANE_ADP_CS_0/CS_1
 #define USB4_LANE_ADP_CS_0          0x00
 #define USB4_LANE_ADP_CS_1          0x01
+#define USB4_LANE_CS_0_SUP_SPEED_MASK       0x000f0000U
+#define USB4_LANE_CS_0_SUP_SPEED_SHIFT      16
+#define USB4_LANE_CS_0_SUP_WIDTH_MASK       0x03f00000U
+#define USB4_LANE_CS_0_SUP_WIDTH_SHIFT      20
 #define USB4_LANE_TARGET_W_SHIFT    4
 #define USB4_LANE_TARGET_W_MASK     (0x3U << 4)
 #define USB4_LANE_TARGET_W_DUAL     0x3U
+#define USB4_LANE_TARGET_W_SINGLE   0x1U
+#define USB4_LANE_CS_1_TARGET_SPEED_MASK    0x0000000fU
+#define USB4_LANE_CS_1_TARGET_WIDTH_MASK    0x00000030U
+#define USB4_LANE_CS_1_TARGET_WIDTH_SHIFT   4
+#define USB4_LANE_CS_1_CURRENT_SPEED_MASK   0x000f0000U
+#define USB4_LANE_CS_1_CURRENT_SPEED_SHIFT  16
+#define USB4_LANE_CS_1_CURRENT_WIDTH_MASK   0x03f00000U
+#define USB4_LANE_CS_1_CURRENT_WIDTH_SHIFT  20
 #define USB4_LANE_CS_1_LD           (1U << 14)  // Link Disable
 #define USB4_LANE_CS_1_LB           (1U << 15)  // Lane Bonding
+// Linux thunderbolt.h enum tb_link_width (current width field values)
+#define TB_LINK_WIDTH_SINGLE        0x1U
+#define TB_LINK_WIDTH_DUAL          0x2U
+#define TB_LINK_WIDTH_ASYM_TX       0x4U
+#define TB_LINK_WIDTH_ASYM_RX       0x8U
 
 // USB4 Port Capability (Cap ID 0x06, e.g. offset 0x9c on Host Router Lane 0)
 #define USB4_PORT_CS_18             0x12
@@ -254,6 +316,44 @@ enum USB4CfgPkgType : uint8_t {
     kUSB4PkgIcmResp     = 12,
 };
 
+// ICM (firmware connection manager) message codes used by Ice Lake / Tiger Lake NHI
+// (Linux drivers/thunderbolt/tb_msgs.h)
+#define USB4_ICM_GET_TOPOLOGY       0x01U
+#define USB4_ICM_DRIVER_READY       0x03U
+#define USB4_ICM_APPROVE_DEVICE     0x04U
+#define USB4_ICM_CHALLENGE_DEVICE   0x05U
+#define USB4_ICM_ADD_DEVICE_KEY     0x06U
+#define USB4_ICM_GET_ROUTE          0x0aU
+#define USB4_ICM_APPROVE_XDOMAIN    0x10U
+#define USB4_ICM_DISCONNECT_XDOMAIN 0x11U
+#define USB4_ICM_PREBOOT_ACL        0x18U
+#define USB4_ICM_USB4_SWITCH_OP     0x20U
+
+// ICM event codes (enum icm_event_code)
+#define USB4_ICM_EVENT_DEVICE_CONNECTED      0x03U
+#define USB4_ICM_EVENT_DEVICE_DISCONNECTED   0x04U
+#define USB4_ICM_EVENT_XDOMAIN_CONNECTED     0x06U
+#define USB4_ICM_EVENT_XDOMAIN_DISCONNECTED  0x07U
+#define USB4_ICM_EVENT_DP_CONFIG_CHANGED     0x08U
+#define USB4_ICM_EVENT_RTD3_VETO             0x0aU
+
+// ICM header flags & response fields
+#define USB4_ICM_FLAGS_ERROR        (1U << 0)
+#define USB4_ICM_FLAGS_NO_KEY       (1U << 1)
+#define USB4_ICM_FLAGS_SLEVEL_SHIFT 3U
+#define USB4_ICM_FLAGS_SLEVEL_MASK  0x18U
+#define USB4_ICM_FLAGS_DUAL_LANE    (1U << 5)
+#define USB4_ICM_FLAGS_WRITE        (1U << 7)
+#define USB4_ICM_TR_FLAGS_RTD3      (1U << 6)
+#define USB4_ICM_TR_INFO_SLEVEL_MASK        0x7U
+#define USB4_ICM_TR_INFO_PROTO_VERSION_SHIFT 4U
+#define USB4_ICM_TR_INFO_PROTO_VERSION_MASK  0x70U
+#define USB4_ICM_TR_INFO_BOOT_ACL_SHIFT      7U
+#define USB4_ICM_TR_INFO_BOOT_ACL_MASK       0x1f80U
+#define USB4_ICM_LINK_INFO_APPROVED         (1U << 8)
+#define USB4_ICM_LINK_INFO_REJECTED         (1U << 9)
+#define USB4_ICM_LINK_INFO_BOOT             (1U << 10)
+
 // USB4 Configuration Spaces (enum tb_cfg_space)
 enum USB4CfgSpace : uint8_t {
     kUSB4SpaceHops      = 0,
@@ -294,17 +394,31 @@ static inline const char *usb4PortTypeName(uint32_t type) {
     }
 }
 
+// Linux tb_regs.h enum tb_port_state
 static inline const char *usb4LaneStateName(uint32_t state) {
     switch (state) {
         case 0:  return "DISABLED";
-        case 1:  return "TRAINING";
-        case 2:  return "CL0";
-        case 3:  return "TX_CL0s";
-        case 4:  return "RX_CL0s";
+        case 1:  return "CONNECTING";
+        case 2:  return "UP";
+        case 3:  return "TX_CL0S";
+        case 4:  return "RX_CL0S";
         case 5:  return "CL1";
         case 6:  return "CL2";
-        case 7:  return "CLd";
+        case 7:  return "UNPLUGGED";
         default: return "UNK";
+    }
+}
+
+// Linux tb_ctl_tx()/tb_ctl_rx_callback() apply cpu_to_be32_array()/be32_to_cpu_array()
+// to the whole control-ring frame, i.e. every 32-bit word (including ICM struct
+// headers made of u8 fields) travels big-endian on the wire.
+static inline void usb4SwapDwords(uint8_t *buf, size_t len) {
+    for (size_t i = 0; i + 4 <= len; i += 4) {
+        uint8_t b0 = buf[i], b1 = buf[i + 1], b2 = buf[i + 2], b3 = buf[i + 3];
+        buf[i]     = b3;
+        buf[i + 1] = b2;
+        buf[i + 2] = b1;
+        buf[i + 3] = b0;
     }
 }
 

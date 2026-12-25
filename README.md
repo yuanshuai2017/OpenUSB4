@@ -30,6 +30,11 @@ Developed on **H3C MegaBook 14** (`Intel Core Ultra 5 228V`, macOS 26.7.3 Tahoe,
 - **Emergency Kill Switch**:
   - Add `-openusb4_off` (or legacy `-lnlusb4_off`) to `boot-args` to disable loading in an emergency
 
+- **Thunderbolt Bridge**:
+  - Referring to the Thunderbolt-related drivers in the Linux source code, port the bridge-related functionality to this driver. For now, register it as a standard Ethernet device rather than a Thunderbolt network adapter, so the Thunderbolt Bridge will not appear for the time being.
+  - Supports cold boot, hot plug, and sleep/wake.
+  - Link status is normal; bidirectional ping is around 0.6 ms; using iperf3 with 4 streams, local receive is 18.3 G/s and local send is 15.8 G/s.
+
 ## Supported Platforms
 
 | Intel Generation | NHI PCI IDs (`8086:...`) | Paired TRP PCI IDs (`TRP0`–`TRP3`) | Status |

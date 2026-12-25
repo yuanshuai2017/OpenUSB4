@@ -15,9 +15,9 @@
 	<key>CFBundlePackageType</key>
 	<string>KEXT</string>
 	<key>CFBundleShortVersionString</key>
-	<string>0.8.0</string>
+	<string>0.8.01</string>
 	<key>CFBundleVersion</key>
-	<string>0.8.0</string>
+	<string>0.8.01</string>
 	<key>IOKitPersonalities</key>
 	<dict>
 		<key>OpenUSB4</key>
@@ -42,6 +42,8 @@
 		<string>1.0.0d1</string>
 		<key>com.apple.iokit.IOPCIFamily</key>
 		<string>1.1</string>
+		<key>com.apple.iokit.IONetworkingFamily</key>
+		<string>2.0</string>
 		<key>com.apple.kpi.bsd</key>
 		<string>10.0.0</string>
 		<key>com.apple.kpi.iokit</key>
