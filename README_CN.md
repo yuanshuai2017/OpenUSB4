@@ -86,6 +86,7 @@ make clean && make MACOS_MIN=26.5
 
 - **已实机验证**：USB4 链路管理、40 Gbps 双通道绑定、单级（`Depth = 1`）PCIe 隧道、双口热插拔/换插、冷启动/重启免拔插、S0ix 睡眠唤醒、原生「系统信息 → 雷雳/USB4」展示，以及 Tiger Lake ICM 原生「雷雳网桥 (`bridge0`)」高速网络（64 KB TSO + `TBNET_E2E` 硬件流控，实测 **`18.3 Gbps`**）。
 - **实验性（待社区双机实测）**：12 代 ～ Panther Lake SW CM 模式下的 XDomain + 双向 DMA Hop 雷雳网桥双机直连通信。
+- **已知限制（Tiger Lake ICM 首次建链空闲延迟）**：11 代 Tiger Lake（固件 ICM 模式）开机/重启后的**首次**雷雳网络连接，空闲单包 `ping` 延迟约为 **`5.5 ms`**（默认开启 `TBNET_E2E` 硬件流控后已彻底消除早期约 `1005 ms` 卡顿与 25% 丢包，当前 0% 丢包；有实际并发流量时延迟仍为 **`~0.4 ms`**、吞吐满速 **`18.3 Gbps`**）。开机后**物理拔插一次雷电线**，后续空闲 `ping` 即可稳定降至 **`~0.5 ms`（`0.47–0.73 ms`）**。驱动侧可见的所有 NHI / Ring / Hop 硬件寄存器在拔插前后完全一致，该首连空闲差异源于 Intel Tiger Lake 闭源 ICM 固件首连状态（同时 ICM 会在固件层随机生成每次重启变化的本机 UUID 并直接拦截回复 `UUID_REQUEST`，驱动无法覆盖）；12 代及以上 SW CM 平台不经过 ICM 固件，无此固件黑盒限制。
 - **尚未实现（按需扩展）**：USB4 内部 DisplayPort 隧道（注：Type-C DP Alt Mode 走独立物理通道不受影响）以及多级菊花链（`Depth >= 2`）。
 - **第三方显卡驱动兼容说明**：若使用第三方 NVIDIA 驱动（如 NullMoth `NVRM`/`NVAccel`）且独显与雷电根端口同属 `PC00`，热插拔或唤醒触发 `IOPCIFamily` 重配置同桥 Root Port 时可能引发显卡挂死，该问题已在 [nullmoth/nvidia-macos-driver#769](https://github.com/nullmoth/nvidia-macos-driver/issues/769) 跟踪。
 
