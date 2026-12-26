@@ -30,9 +30,11 @@
 - **紧急关闭开关**：
   - 必要时在 `boot-args` 中加入 `-openusb4_off`（兼容旧参数 `-lnlusb4_off`）即可完全跳过驱动加载
   - 加入 `-openusb4_nonet` 可仅关闭雷雳网桥 / ThunderboltIP 虚拟网卡，保留 USB4 PCIe 隧道功能
+  - 加入 `-openusb4_noe2e` 可关闭 ThunderboltIP 接收环硬件端到端流控（`TBNET_E2E`，默认开启，与 Linux `thunderbolt-net` 保持一致）
 - **原生「雷雳网桥 (`bridge0`)」与 ThunderboltIP 点对点高速网络**：
-  - 通过轻量 `AppleThunderboltIPPort` 父类与 `IOBuiltin` / `IOLocation` 属性将控制器注册为内置雷雳网卡（**「雷雳 1」/「雷雳 2」**），macOS `configd` 首次识别后会自动创建原生 **「雷雳网桥 (`bridge0`)」**（自动继承 `TSO4`）
-  - 同时支持 **固件 ICM 模式**（11 代 Tiger Lake，由 [@qqaoshi888](https://github.com/qqaoshi888) 贡献并双机实测冷启动/热插拔/睡眠唤醒正常，双端 ping 约 `0.6 ms`，`iperf3` 4 路本机接收 **`18.3 Gbps`**、发送 **`15.8 Gbps`**）与 **软件连接管理器（SW CM）原生 XDomain + 双向 DMA Hop 隧道**（覆盖 11 代 ～ 酷睿 Ultra 2/3 代；已在 Lunar Lake 上通过单机 `bridge0`、唤醒与 `98.2%` S0ix 零回归验证，SW CM 双机直连压测正在 `feat/thunderboltip` 分支招募社区实测）
+  - 通过轻量 `AppleThunderboltIPPort` 父类与 `IOBuiltin` / `IOLocation` 属性将控制器注册为内置雷雳网卡（**「雷雳 1」/「雷雳 2」**），macOS `configd` 首次识别后会自动创建原生 **「雷雳网桥 (`bridge0`)」**，并完整支持 64 KB IPv4 TSO（`if_tso_v4_mtu = 65500`）与收发校验和卸载
+  - 默认开启标准 **NHI 硬件端到端流控（`TBNET_E2E`）** 并支持 `ifconfig down/up` 完整断开重连，行为对齐 Linux 主线 `thunderbolt-net` 与苹果原生 `AppleThunderboltIP`
+  - 同时支持 **固件 ICM 模式**（11 代 Tiger Lake，由 [@qqaoshi888](https://github.com/qqaoshi888) 贡献并提供真机联调，已与 M4 Mac mini 经原生 `bridge0` 双机实测通过：**`18.3 Gbps`** 双向满速、高负载零 RX 错误、冷启动空闲单包 ping 约 `5.5 ms` 零丢包、并发流量下 `0.4 ms`、热插拔后 `0.5 ms`、睡眠唤醒正常）与 **软件连接管理器（SW CM）原生 XDomain + 双向 DMA Hop 隧道**（覆盖 11 代 ～ 酷睿 Ultra 2/3 代；已在 Lunar Lake 上通过单机 `bridge0`、唤醒与 `98.2%` S0ix 零回归验证，欢迎社区进行 SW CM 双机直连测试）
 
 ## 支持平台列表
 
@@ -43,7 +45,7 @@
 | **Alder Lake**（12 代） | `463e`、`466d` | `466e`、`463f`、`462f`、`461f` | ✅ 已实机验证（`463e`，i7-12700H，macOS 26.7.3） |
 | **Meteor Lake-M** | `7eb2` | `7eb4`、`7eb5` | 已内置（待社区实机反馈） |
 | **Raptor Lake**（13/14 代） | `a73e`、`a76d` | `a76e`、`a73f`、`a72f`、`a71f` | 已内置（待社区实机反馈） |
-| **Tiger Lake**（11 代 UP3/UP4/H） | `9a1b`、`9a1d`、`9a1f`、`9a21` | `9a23`～`9a29` / `9a2b`～`9a31` | ✅ 已实机验证（ICM + 雷雳网络 PR #4；`feat/thunderboltip` 回归验证中） |
+| **Tiger Lake**（11 代 UP3/UP4/H） | `9a1b`、`9a1d`、`9a1f`、`9a21` | `9a23`～`9a29` / `9a2b`～`9a31` | ✅ 已实机验证（`9a1b`/`9a1d`，macOS 15.8.2，ICM + 原生 `bridge0` `18.3 Gbps` TSO，PR #4） |
 | **Panther Lake-M/P**（酷睿 Ultra 3 代） | `e333`、`e334`、`e433`、`e434` | `e34e`/`e34f`/`e360`/`e337`、`e44e`/`e44f`/`e460`/`e437` | 已内置（待社区实机反馈） |
 
 ## 编译方法
@@ -82,8 +84,8 @@ make clean && make MACOS_MIN=26.5
 
 ## 当前支持范围与已知限制
 
-- **已实机验证**：USB4 链路管理、40 Gbps 双通道绑定、单级（`Depth = 1`）PCIe 隧道、双口热插拔/换插、冷启动/重启免拔插、S0ix 睡眠唤醒、原生「系统信息 → 雷雳/USB4」展示、原生「雷雳网桥 (`bridge0`)」自动注册以及 Tiger Lake ICM 雷雳网络（`18.3 Gbps` RX / `15.8 Gbps` TX）。
-- **实验性（待社区双机实测）**：12 代 ～ Panther Lake SW CM 模式下的 XDomain + 双向 DMA Hop 雷雳网桥双机直连通信，以及注册为原生 `bridge0` 后的多路 `iperf3` 吞吐复测。
+- **已实机验证**：USB4 链路管理、40 Gbps 双通道绑定、单级（`Depth = 1`）PCIe 隧道、双口热插拔/换插、冷启动/重启免拔插、S0ix 睡眠唤醒、原生「系统信息 → 雷雳/USB4」展示，以及 Tiger Lake ICM 原生「雷雳网桥 (`bridge0`)」高速网络（64 KB TSO + `TBNET_E2E` 硬件流控，实测 **`18.3 Gbps`**）。
+- **实验性（待社区双机实测）**：12 代 ～ Panther Lake SW CM 模式下的 XDomain + 双向 DMA Hop 雷雳网桥双机直连通信。
 - **尚未实现（按需扩展）**：USB4 内部 DisplayPort 隧道（注：Type-C DP Alt Mode 走独立物理通道不受影响）以及多级菊花链（`Depth >= 2`）。
 - **第三方显卡驱动兼容说明**：若使用第三方 NVIDIA 驱动（如 NullMoth `NVRM`/`NVAccel`）且独显与雷电根端口同属 `PC00`，热插拔或唤醒触发 `IOPCIFamily` 重配置同桥 Root Port 时可能引发显卡挂死，该问题已在 [nullmoth/nvidia-macos-driver#769](https://github.com/nullmoth/nvidia-macos-driver/issues/769) 跟踪。
 
@@ -109,7 +111,7 @@ make clean && make MACOS_MIN=26.5
 
 ## 贡献者与致谢
 
-- [@qqaoshi888](https://github.com/qqaoshi888) —— 11 代 Tiger Lake 固件 ICM 适配与参照 Linux 移植的 ThunderboltIP 雷雳网络核心实现（双机实测 `18.3 Gbps` RX / `15.8 Gbps` TX，PR #4）。
+- [@qqaoshi888](https://github.com/qqaoshi888) —— 11 代 Tiger Lake 固件 ICM 适配、参照 Linux 移植的 ThunderboltIP 雷雳网络核心实现及真机双机联调（原生 `bridge0` 64 KB TSO + `TBNET_E2E` 实测 `18.3 Gbps`，PR #4）。
 - [@daliansky](https://github.com/daliansky) —— Arrow Lake-S（Z890）实机适配与验证、macOS 15 OpenCore prelink `___cxa_atexit` 修复、移除无用 TX 中断标志以及下游热插拔 `NOTIFY_ACK` 防风暴修复（PR #2）。
 - [@bmwisbmw](https://github.com/bmwisbmw) —— 12 代 Alder Lake（`8086:463e`）实机验证与 NullMoth 兼容性排查反馈（Issue #1）。
 

@@ -50,9 +50,6 @@ public:
     void deliverRx(const uint8_t *data, uint32_t len);
     void publishStats();
     void setLinkUp(bool up);
-    // v0.9.59: one-time sustained link-down window after the FIRST link-up.
-    // See TBNetwork.cpp::kickFirstLinkDownUp().
-    void kickFirstLinkDownUp();
     void wakeQueue();
     bool isLinkUp() const { return fLinkUp; }
     // fEnabled is set by IONetworkInterface::enable() -> TBNetController::enable().
@@ -75,13 +72,6 @@ private:
     bool fStarted;
     bool fEnabled;
     bool fTsoBridgeSynced;
-    // v0.9.59 first link-up sustained link-down kick state machine:
-    // 0 = idle/done, 1 = armed (waiting before link-down), 2 = link-down
-    // (waiting before link-active). fFirstLinkKickDone makes it run once per
-    // driver instance; replugs already have a real link-down transition.
-    bool fFirstLinkKickDone;
-    uint8_t fFirstLinkKickStage;
-    uint8_t fFirstLinkKickTicks;
     uint64_t fEnabledUptime;
     uint32_t fTxPackets;
     uint32_t fRxPackets;

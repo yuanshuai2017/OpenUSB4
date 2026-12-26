@@ -97,6 +97,7 @@ private:
     bool     fIcmMode;
     bool     fNativeUsb4Granted;
     bool     fNetEnabled;
+    bool     fTbipE2eEnabled;
     uint8_t  fIcmMsiVector;
     uint32_t fPlatOscSupport;
     uint8_t  fIcmProtoVersion;
@@ -454,6 +455,7 @@ public:
                           bool *tsoFinalized);
     void tbipNetControllerStopping();
     void tbipNetControllerEnabled();
+    void tbipNetControllerDisabled();
 };
 
 #endif // OPENUSB4_HPP

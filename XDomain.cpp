@@ -204,11 +204,12 @@ void OpenUSB4::xdomainBuildPropertyBlock() {
 
     // Child directory "network": uuid + 4 immediate properties
     memcpy(b + kChildOff * 4, kTbnetDirUuid, 16);
-    static const struct { const char *key; uint32_t val; } tbnetProps[4] = {
+    const uint32_t prtcstns = (fTbipE2eEnabled ? 1U : 0U) | 2U | 4U; // [TBNET_E2E |] MATCH_FRAGS_ID | 64K_FRAMES
+    const struct { const char *key; uint32_t val; } tbnetProps[4] = {
         { "prtcid",   1 },                 // ThunderboltIP protocol id
         { "prtcvers", 1 },                 // protocol version
         { "prtcrevs", 1 },                 // protocol revision
-        { "prtcstns", 2 | 4 },             // MATCH_FRAGS_ID | 64K_FRAMES
+        { "prtcstns", prtcstns },
     };
     for (uint32_t i = 0; i < 4; i++) {
         uint8_t *e = b + (kChildOff + 4 + i * 4) * 4;
@@ -398,20 +399,20 @@ void OpenUSB4::xdomainOnConnect(const uint8_t *localUuid, const uint8_t *remoteU
     // per-controller identifier) so the macOS interface identity persists.
     tbipComputeStableMac();
 
+    xdomainBuildPropertyBlock();
+
     // Linux tbnet_open(): defer the TBIP login/carrier-up sequence until
     // IONetworkInterface::enable() has opened the interface. On cold boot
     // XDomain connects while the system is still booting and enable() runs
     // later; starting login/link-active before that leaves BSD/DLIL with no
-    // open-state carrier off->on transition (the ~1s first-link TX stall).
-    // When the interface is already enabled (hotplug), start immediately.
+    // open-state carrier off->on transition. When the interface is already
+    // enabled (hotplug), start immediately.
     fTbipStartLoginPending = true;
     if (fNetController && fNetController->isEnabled()) {
         tbipBeginLoginWhenReady();
     } else {
         setProperty("Stage7_TbipLoginGate", "wait_enable");
     }
-
-    xdomainBuildPropertyBlock();
 
     char ls[48], rs[48], os[48];
     xdUuidStr(fXdLocalUuid, ls, sizeof(ls));
@@ -565,11 +566,6 @@ void OpenUSB4::xdomainTimerFired() {
         }
     } else {
         fTbipTxStallTicks = 0;
-    }
-    // v0.9.59: one-time sustained link-down window after the first link-up.
-    // Gives BSD/ifnet a real link-down transition it never saw on first link-up.
-    if (fNetController && fNetRingStarted) {
-        fNetController->kickFirstLinkDownUp();
     }
     // Linux tbnet data path is interrupt/NAPI driven only - no timer polling.
     if (fXdUp && fXdTimer) {
@@ -1422,6 +1418,21 @@ bool OpenUSB4::tbipStartRings() {
     fTbipTxWatchCons = 0;
     fTbipTxStallTicks = 0;
 
+    // Cleanly disable and zero Ring 1 before reprogramming it, matching
+    // tbipStopRings() and reprogramControlRings().
+    writeMMIO32(txOptOff + 0, 0);
+    writeMMIO32(rxOptOff + 0, 0);
+    (void)readMMIO32(rxOptOff + 0);
+    writeMMIO32(txRingOff + 0, 0);
+    writeMMIO32(txRingOff + 4, 0);
+    writeMMIO32(txRingOff + 8, 0);
+    writeMMIO32(txRingOff + 12, 0);
+    writeMMIO32(rxRingOff + 0, 0);
+    writeMMIO32(rxRingOff + 4, 0);
+    writeMMIO32(rxRingOff + 8, 0);
+    writeMMIO32(rxRingOff + 12, 0);
+    (void)readMMIO32(rxRingOff + 8);
+
     // Linux tbnet_open(): tb_ring_throttling(tx/rx, TBNET_THROTTLING=128000ns)
     // -> REG_INT_THROTTLING_RATE + vector*4 = 128000/256 = 500 (0x1f4).
     // programRingInterruptVector() below writes this per ring, matching Linux
@@ -1436,14 +1447,24 @@ bool OpenUSB4::tbipStartRings() {
     writeMMIO32(txOptOff + 4, 0);
     writeMMIO32(txOptOff + 0, NHI_RING_FLAG_ENABLE);
 
-    // Linux tb_ring_start() RX ring (frame mode, sof_mask=BIT(1), eof_mask=BIT(2)).
-    // Per upstream fix, prime RX descriptors BEFORE enabling paths so early
-    // frames from macOS land in valid descriptors.
+    // Linux tb_ring_start() RX ring (frame mode, sof_mask=BIT(1), eof_mask=BIT(2)):
+    // enable the ring FIRST (cons=0, prod=0), optionally enable E2E flow control
+    // bound to NET_TX_RING_HOP (matching Linux tbnet_open() + nhi.c:776),
+    // THEN post descriptors 0..size-2 and ring the consumer doorbell.
     writeMMIO32(rxRingOff + 0, static_cast<uint32_t>(fNetRxRingPhys & 0xffffffffULL));
     writeMMIO32(rxRingOff + 4, static_cast<uint32_t>(fNetRxRingPhys >> 32));
     writeMMIO32(rxRingOff + 8, 0);
     writeMMIO32(rxRingOff + 12, (0U << 16) | NET_RING_SIZE);
     writeMMIO32(rxOptOff + 4, ((1U << TBIP_PDF_FRAME_START) << 16) | (1U << TBIP_PDF_FRAME_END));
+    writeMMIO32(rxOptOff + 0, NHI_RING_FLAG_ENABLE);
+    (void)readMMIO32(rxOptOff + 0);
+    if (fTbipE2eEnabled) {
+        writeMMIO32(rxOptOff + 0,
+                    NHI_RING_FLAG_ENABLE | NHI_RING_FLAG_E2E_FC |
+                    ((static_cast<uint32_t>(NET_TX_RING_HOP) << 12) & 0x007ff000U));
+        (void)readMMIO32(rxOptOff + 0);
+    }
+    setProperty("Stage7_TbipE2E", fTbipE2eEnabled ? "on" : "off");
 
     // Post RX descriptors 0..size-2, then notify head (ring_iowrite_cons)
     for (uint16_t i = 0; i < NET_RING_SIZE - 1; i++) {
@@ -1455,7 +1476,6 @@ bool OpenUSB4::tbipStartRings() {
     }
     xdBarrier();
     writeMMIO32(rxRingOff + 8, fNetRxHead);
-    writeMMIO32(rxOptOff + 0, NHI_RING_FLAG_ENABLE);
 
     // Mark rings live BEFORE unmasking their interrupts: interruptOccurred()
     // gates NAPI poll on fNetRingStarted, so an MSI arriving during unmask
@@ -2269,4 +2289,19 @@ void OpenUSB4::tbipNetControllerEnabled() {
     // (already periodic while fXdUp) starts the deferred login on the OpenUSB4
     // workloop within the next 300 ms tick.
     setProperty("Stage7_NetEnableGate", "enabled");
+    if (fXdUp && !fNetRingStarted) {
+        fTbipStartLoginPending = true;
+    }
+}
+
+void OpenUSB4::tbipNetControllerDisabled() {
+    setProperty("Stage7_NetEnableGate", "disabled");
+    if (fXdUp && (fNetRingStarted || fTbipLoginSent || fTbipLoginWorkArmed)) {
+        fTbipAcceptLogin = false;
+        fTbipLoginWorkArmed = false;
+        fTbipStartLoginPending = false;
+        fTbipTearDownPending = true;
+        fTbipTearDownRearm = false;
+        fTbipTearDownSendLogout = true;
+    }
 }

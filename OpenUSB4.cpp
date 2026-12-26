@@ -52,6 +52,7 @@ bool OpenUSB4::init(OSDictionary *dict) {
     fIcmMode = false;
     fNativeUsb4Granted = false;
     fNetEnabled = true;
+    fTbipE2eEnabled = true;
     fIcmMsiVector = 0;
     fPlatOscSupport = 0;
     fIcmProtoVersion = 0;
@@ -4479,6 +4480,10 @@ bool OpenUSB4::start(IOService *provider) {
     int noNetArg = 0;
     if (PE_parse_boot_argn("-openusb4_nonet", &noNetArg, sizeof(noNetArg))) {
         fNetEnabled = false;
+    }
+    int noE2eArg = 0;
+    if (PE_parse_boot_argn("-openusb4_noe2e", &noE2eArg, sizeof(noE2eArg))) {
+        fTbipE2eEnabled = false;
     }
     IOReturn pciPmRet = fPCIDevice->enablePCIPowerManagement(kPCIPMCSPowerStateD3);
     setProperty("Stage5_PCI_PM_D3", (pciPmRet == kIOReturnSuccess) ? "enabled" : "err");

@@ -30,9 +30,11 @@ Developed on **H3C MegaBook 14** (`Intel Core Ultra 5 228V`, macOS 26.7.3 Tahoe,
 - **Emergency Kill Switches**:
   - Add `-openusb4_off` (or legacy `-lnlusb4_off`) to `boot-args` to disable loading completely
   - Add `-openusb4_nonet` to disable only the ThunderboltIP / Thunderbolt Bridge network controller while keeping USB4 PCIe tunneling enabled
+  - Add `-openusb4_noe2e` to disable ThunderboltIP RX hardware E2E flow control (`TBNET_E2E`, enabled by default matching Linux `thunderbolt-net`)
 - **Native Thunderbolt Bridge (`ThunderboltIP` / `bridge0`)**:
-  - Registers each NHI controller as a built-in `AppleThunderboltIPPort` (`Thunderbolt 1` / `Thunderbolt 2`), so macOS `configd` automatically creates and manages the native **Thunderbolt Bridge (`bridge0`)** (with `TSO4` inherited)
-  - Supports **both** Firmware ICM mode (11th Gen Tiger Lake, contributed by [@qqaoshi888](https://github.com/qqaoshi888) and verified dual-host at ~0.6 ms ping, `18.3 Gbps` RX / `15.8 Gbps` TX via 4-stream `iperf3`, cold boot, hot-plug, and sleep/wake) **and** Software Connection Manager (SW CM) XDomain discovery + bidirectional DMA Hop tunneling across Intel 11th Gen – Core Ultra Series 2/3 (Lunar Lake single-host verified with `98.2%` `SLP_S0` S0ix residency and zero PCIe/wake regressions; SW CM dual-host testing in progress on `feat/thunderboltip`)
+  - Registers each NHI controller as a built-in `AppleThunderboltIPPort` (`Thunderbolt 1` / `Thunderbolt 2`), so macOS `configd` automatically creates and manages the native **Thunderbolt Bridge (`bridge0`)** with 64 KB IPv4 TSO (`if_tso_v4_mtu = 65500`) and RX/TX checksum offload
+  - Enables standard **NHI E2E hardware flow control (`TBNET_E2E`)** and clean `ifconfig down/up` teardown/reconnect matching Linux `thunderbolt-net` and Apple `AppleThunderboltIP`
+  - Supports **both** Firmware ICM mode (11th Gen Tiger Lake, contributed by [@qqaoshi888](https://github.com/qqaoshi888) and dual-host verified over native `bridge0` against an M4 Mac mini at **`18.3 Gbps`** bidirectional `iperf3` with zero RX errors, ~`5.5 ms` / 0% loss cold-boot idle ping, ~`0.4 ms` active-load ping, ~`0.5 ms` post-hotplug ping, and sleep/wake) **and** Software Connection Manager (SW CM) XDomain discovery + bidirectional DMA Hop tunneling across Intel 11th Gen – Core Ultra Series 2/3 (Lunar Lake single-host verified with `98.2%` `SLP_S0` S0ix residency and zero PCIe/wake regressions; SW CM dual-host testing welcomed)
 
 ## Supported Platforms
 
@@ -43,7 +45,7 @@ Developed on **H3C MegaBook 14** (`Intel Core Ultra 5 228V`, macOS 26.7.3 Tahoe,
 | **Alder Lake** (12th Gen) | `463e`, `466d` | `466e`, `463f`, `462f`, `461f` | Verified (`463e`, i7-12700H, macOS 26.7.3) |
 | **Meteor Lake-M** | `7eb2` | `7eb4`, `7eb5` | Built-in (awaiting community test) |
 | **Raptor Lake** (13th/14th Gen) | `a73e`, `a76d` | `a76e`, `a73f`, `a72f`, `a71f` | Built-in (awaiting community test) |
-| **Tiger Lake** (11th Gen UP3/UP4/H) | `9a1b`, `9a1d`, `9a1f`, `9a21` | `9a23`–`9a29` / `9a2b`–`9a31` | Verified (ICM + ThunderboltIP, PR #4; re-testing on `feat/thunderboltip`) |
+| **Tiger Lake** (11th Gen UP3/UP4/H) | `9a1b`, `9a1d`, `9a1f`, `9a21` | `9a23`–`9a29` / `9a2b`–`9a31` | Verified (`9a1b`/`9a1d`, macOS 15.8.2, ICM + native `bridge0` `18.3 Gbps` TSO, PR #4) |
 | **Panther Lake-M/P** (Core Ultra Series 3) | `e333`, `e334`, `e433`, `e434` | `e34e`/`e34f`/`e360`/`e337`, `e44e`/`e44f`/`e460`/`e437` | Built-in (awaiting community test) |
 
 ## Build
@@ -82,8 +84,8 @@ The built kext is placed at `build/OpenUSB4.kext`.
 
 ## Current Scope & Limitations
 
-- Verified protocols: USB4 link management, 40 Gbps dual-lane bonding, single-depth (`Depth = 1`) PCIe tunneling, hot-plug/swap, cold-boot/reboot without replugging, S0ix wake, native System Information reporting, native Thunderbolt Bridge (`bridge0`) registration, and Tiger Lake ICM ThunderboltIP networking (`18.3 Gbps` RX / `15.8 Gbps` TX).
-- Experimental / awaiting dual-host community verification: SW CM XDomain + bidirectional DMA Hop ThunderboltIP networking (12th Gen – Panther Lake) and native `bridge0` multi-stream throughput after `AppleThunderboltIPPort` refactoring.
+- Verified protocols: USB4 link management, 40 Gbps dual-lane bonding, single-depth (`Depth = 1`) PCIe tunneling, hot-plug/swap, cold-boot/reboot without replugging, S0ix wake, native System Information reporting, and Tiger Lake ICM native Thunderbolt Bridge (`bridge0`) networking (`18.3 Gbps` with 64 KB TSO & `TBNET_E2E` hardware flow control).
+- Experimental / awaiting dual-host community verification: SW CM XDomain + bidirectional DMA Hop ThunderboltIP networking on 12th Gen – Panther Lake hosts.
 - Not yet implemented: USB4 internal DisplayPort tunneling (Type-C DP Alt Mode works independently) and multi-hop daisy chains (`Depth >= 2`).
 - Known upstream compatibility note: Users running third-party NVIDIA drivers (e.g. NullMoth `NVRM`/`NVAccel`) on systems sharing the same PCI root bridge (`PC00`) may encounter a GPU hang when `IOPCIFamily` reconfigures sibling bridges during Thunderbolt hot-plug or wake; tracked upstream at [nullmoth/nvidia-macos-driver#769](https://github.com/nullmoth/nvidia-macos-driver/issues/769).
 
@@ -109,7 +111,7 @@ Only **two places** need an entry:
 
 ## Contributors & Acknowledgements
 
-- [@qqaoshi888](https://github.com/qqaoshi888) — Tiger Lake (11th Gen) Firmware ICM support and Linux-to-macOS ThunderboltIP XDomain/DMA networking port (`18.3 Gbps` RX / `15.8 Gbps` TX verified, PR #4).
+- [@qqaoshi888](https://github.com/qqaoshi888) — Tiger Lake (11th Gen) Firmware ICM support, Linux-to-macOS ThunderboltIP XDomain/DMA networking port, and live dual-host remote debugging (`18.3 Gbps` native `bridge0` TSO + `TBNET_E2E` verified, PR #4).
 - [@daliansky](https://github.com/daliansky) — Arrow Lake-S (Z890) real-hardware verification, `-fno-use-cxa-atexit` OpenCore prelink fix for macOS 15, TX IRQ cleanup, and downstream HotPlug `NOTIFY_ACK` storm fix (PR #2).
 - [@bmwisbmw](https://github.com/bmwisbmw) — 12th Gen Alder Lake (`8086:463e`) real-hardware verification and NullMoth compatibility investigation (Issue #1).
 

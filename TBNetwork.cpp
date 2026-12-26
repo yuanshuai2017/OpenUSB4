@@ -27,9 +27,6 @@ bool TBNetController::init(OSDictionary *dictionary) {
     fStarted = false;
     fEnabled = false;
     fTsoBridgeSynced = false;
-    fFirstLinkKickDone = false;
-    fFirstLinkKickStage = 0;
-    fFirstLinkKickTicks = 0;
     fEnabledUptime = 0;
     fTxPackets = 0;
     fRxPackets = 0;
@@ -159,8 +156,8 @@ IOReturn TBNetController::enable(IONetworkInterface *interface) {
     setProperty("Stage7_NetEnabledUptime", fEnabledUptime, 64);
     // Set if_tso_v4_mtu = 65500 immediately (before bridge_ioctl_add() runs);
     // avoid re-entrant ifnet_event() from inside the SIOCSIFFLAGS ioctl path.
-    // setLinkUp(true) / kickFirstLinkDownUp() also trigger a bridge TSO refresh
-    // on the workloop in case bridge0 attached before enable().
+    // setLinkUp(true) also triggers a bridge TSO refresh on the workloop in
+    // case bridge0 attached before enable().
     applyTsoMtuAndNotify(interface ? interface : fInterface, false);
     // Replay the controller's current link state now that the interface is
     // actually open/enabled. This mirrors Linux netif_carrier_off/on after
@@ -188,6 +185,9 @@ IOReturn TBNetController::disable(IONetworkInterface *interface) {
     fEnabledUptime = 0;
     if (fLinkUp) {
         setLinkStatus(kIONetworkLinkValid, fActiveMedium, 0);
+    }
+    if (fOwner) {
+        fOwner->tbipNetControllerDisabled();
     }
     setProperty("Stage7_NetEnabled", "no");
     IOLog("TBNetController: disable()\n");
@@ -324,24 +324,6 @@ void TBNetController::setLinkUp(bool up) {
         } else {
             setLinkStatus(kIONetworkLinkValid, fActiveMedium, 0);
         }
-        // v0.9.59: on the driver instance's FIRST link-up, setLinkUp(false)
-        // from xdomainOnConnect() was a no-op (fLinkUp was already false), so
-        // BSD/ifnet never received a real link-down event before the first
-        // link-active. Three-way timing captures (first_timing /
-        // first_intervals / replug_intervals) proved that the entire ~1s
-        // delay is BEFORE outputPacket() (tx_queue_ms == ping interval),
-        // while driver + hardware + RX delivery is ~1ms; a replug (which
-        // emits a real, multi-second link-down) makes it <1ms immediately.
-        // v0.9.56 failed because it called setLinkStatus(down) and
-        // setLinkStatus(up) back-to-back with no time window. Arm a delayed
-        // state machine that emits a genuine link-down, holds it for ~600ms,
-        // then restores link-active. This does NOT touch RX/TX packet copy,
-        // reassembly, TSO, or the ring lifecycle.
-        if (!fFirstLinkKickDone && !fFirstLinkKickStage) {
-            fFirstLinkKickStage = 1;
-            fFirstLinkKickTicks = 0;
-            setProperty("Stage7_FirstLinkKick", "armed");
-        }
     } else {
         IOLog("TBNetController: link down\n");
         setProperty("TBIP Link", "down");
@@ -349,41 +331,6 @@ void TBNetController::setLinkUp(bool up) {
         // and retain the active medium so configd sees an explicit link-down
         // event and clears LinkQuality instead of staying "connected".
         setLinkStatus(kIONetworkLinkValid, fActiveMedium, 0);
-        // A genuine link-down (disconnect/replug) supersedes the one-time
-        // kick; do not emit a synthetic down/up on top of a real teardown.
-        fFirstLinkKickStage = 0;
-        fFirstLinkKickTicks = 0;
-    }
-}
-
-void TBNetController::kickFirstLinkDownUp() {
-    if (!fFirstLinkKickStage || !fStarted || !fEnabled || !fInterface ||
-        !fActiveMedium || !fLinkUp) {
-        return;
-    }
-    // Driven by xdomainTimerFired() every 300ms. When enX is a member of
-    // macOS Thunderbolt Bridge (bridge0), allow 4 ticks (~1.2s) for bridge0
-    // initial link/IP bring-up to settle, then hold link-down for 5 ticks
-    // (~1.5s) so bridge0 + IPConfiguration unambiguously process a full
-    // active -> inactive -> active cycle before restoring link-active.
-    const uint8_t neededTicks = (fFirstLinkKickStage == 1) ? 4U : 5U;
-    if (++fFirstLinkKickTicks < neededTicks) {
-        return;
-    }
-    fFirstLinkKickTicks = 0;
-    if (fFirstLinkKickStage == 1) {
-        setLinkStatus(kIONetworkLinkValid, fActiveMedium, 0);
-        setProperty("Stage7_FirstLinkKick", "down");
-        fFirstLinkKickStage = 2;
-        IOLog("TBNetController: first link-down kick (down)\n");
-    } else if (fFirstLinkKickStage == 2) {
-        applyTsoMtuAndNotify(fInterface, true);
-        setLinkStatus(kIONetworkLinkValid | kIONetworkLinkActive,
-                      fActiveMedium, 80000000000ULL);
-        setProperty("Stage7_FirstLinkKick", "down_up_done");
-        fFirstLinkKickStage = 0;
-        fFirstLinkKickDone = true;
-        IOLog("TBNetController: first link-down kick done\n");
     }
 }
 
@@ -560,6 +507,15 @@ UInt32 TBNetController::outputPacket(mbuf_t m, void *param) {
     }
     bool tsoOk = false;
     int ret = fOwner->tbipTransmitMbuf(m, totalLen, tsoReq, csumReq, &tsoOk);
+    if (ret == -1) {
+        // Linux netif_stop_queue() + NETDEV_TX_BUSY -> keep mbuf for retry
+        fTxStalls++;
+        if (getOutputQueue()) {
+            return kIOReturnOutputStall;
+        }
+        freePacket(m);
+        return kIOReturnOutputSuccess;
+    }
     if (tsoReq != 0) {
         if (tsoOk) {
             fTsoPackets++;
@@ -573,15 +529,6 @@ UInt32 TBNetController::outputPacket(mbuf_t m, void *param) {
                      static_cast<unsigned>(tsoReq), totalLen);
             fOwner->setProperty("Stage7_TsoLastFail", tdiag);
         }
-    }
-    if (ret == -1) {
-        // Linux netif_stop_queue() + NETDEV_TX_BUSY -> keep mbuf for retry
-        fTxStalls++;
-        if (getOutputQueue()) {
-            return kIOReturnOutputStall;
-        }
-        freePacket(m);
-        return kIOReturnOutputSuccess;
     }
     if (ret == 0) {
         fTxPackets++;
