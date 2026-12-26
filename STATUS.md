@@ -1,16 +1,18 @@
 # 雷电 4 / USB4 线进度状态（H3C MegaBook 14）
 
-> **最后更新**：2026-12-17  
+> **最后更新**：2026-12-26  
 > **适用基线**：macOS 26.7.3 Tahoe（`Darwin 25.6.0`），OpenCore 1.0.8，SMBIOS `MacBookPro16,2`  
 > **说明**：本文件供总仓 `H3C-MegaBook-Hackintosh` 按 `SYNC_GUIDE.md` 读取汇总，本模块未直接修改或推送总仓，也未触碰任何 macOS 系统目录 / AuxKC。
 >
-> **v0.8.0 演进说明（已实机全链路验收通过）**：合入 PR #2（`@daliansky`：Z890 Arrow Lake-S、`-fno-use-cxa-atexit`、TX IRQ 清理、下游热插拔 `NOTIFY_ACK` 防风暴），重构为统一 Intel 11 代～Panther Lake 平台映射表，并将驱动由 `LNLUSB4.kext` 正式更名为通用项目 **`OpenUSB4.kext`**（Bundle ID：`io.github.yuanshuai2017.OpenUSB4`，保留 `-openusb4_off` 与旧版 `-lnlusb4_off` 应急开关）。实机回归验证全部通过：双口热插拔/换口、`P01/P03` 拔空 LTR 复位后 S0ix `SLP_S0` 驻留 `405.3 s`（累计 8 次睡眠 `8,787 s`）、插盘重启免拔插自动建立 `40 Gbps` 双通道绑定 PCIe 隧道、稳态 `Stage2_IRQ_Count = 2` 零虚假中断。
+> **v0.9.0-beta（`feat/thunderboltip` 分支，已在 H3C MegaBook 14 单机全链路实测通过，待社区双机联调后合入 `main`）**：基于社区 PR #4（`@qqaoshi888`：Tiger Lake ICM 与 ThunderboltIP 移植）重构并彻底隔离 SW CM 与 ICM 路径，修复了 Lunar Lake `REG_FW_STS` 误进 ICM、`cmuv` 降级、TX0 虚假中断、唤醒 RX0 提前解屏蔽导致 `enumerateHostRouter()` 超时等回归问题；补齐了面向 Intel 11 代～Panther Lake 的 **SW CM XDomain 协议发现 + 双向 DMA Hop 隧道**，并通过 `AppleThunderboltIPPort` 抽象父类 + `IOBuiltin`/`IOLocation` 实现 macOS 原生 **「雷雳 1 (`en6`)」与「雷雳网桥 (`bridge0`)」全自动注册**（自动继承 `TSO4`）。本机实机验收全部通过：原生 `Thunderbolt Bridge (bridge0)` 自动生成、睡眠 `139 s` 达成 `SLP_S0` 驻留 **`136.53 s`（`98.2%`）**、唤醒后 `Stage2_HostRouter_Status = "ok"`、`Stage5_Sleep_PMCSR = 0x000b` → `Stage5_Wake_PMCSR = 0x0008`、双口热插拔/换口与 `Stage5_TRP_LtrReset_P01/03` 全部 `ok`（新增 `-openusb4_nonet` 应急开关）。
+>
+> **v0.8.0 演进说明（`main` 稳定基线，已实机全链路验收通过）**：合入 PR #2（`@daliansky`：Z890 Arrow Lake-S、`-fno-use-cxa-atexit`、TX IRQ 清理、下游热插拔 `NOTIFY_ACK` 防风暴），重构为统一 Intel 11 代～Panther Lake 平台映射表，并将驱动由 `LNLUSB4.kext` 正式更名为通用项目 **`OpenUSB4.kext`**（Bundle ID：`io.github.yuanshuai2017.OpenUSB4`，保留 `-openusb4_off` 与旧版 `-lnlusb4_off` 应急开关）。实机回归验证全部通过：双口热插拔/换口、`P01/P03` 拔空 LTR 复位后 S0ix `SLP_S0` 驻留 `405.3 s`（累计 8 次睡眠 `8,787 s`）、插盘重启免拔插自动建立 `40 Gbps` 双通道绑定 PCIe 隧道、稳态 `Stage2_IRQ_Count = 2` 零虚假中断。
 
 ---
 
 ## 1. 当前状态与已完成功能
 
-- **整体状态**：✅ **原生 USB4 / 雷电 4 双口 40 Gbps PCIe 隧道（实测裸盘读 `1802.3 MB/s`）+ 热插拔/换口 + 冷启动/重启免拔插 + 纯 MSI 事件驱动低功耗模式 + 全场景 S0ix 深度低功耗（冷启与热拔出后均达 `SLP_S0 99%+`）睡眠/唤醒 + macOS「系统信息 → 雷雳/USB4」原生显示 + Intel 11 代～Panther Lake 统一多平台映射表全部实机验收通过**（最新 `OpenUSB4 v0.8.0`，已部署至 EFI 并完成全链路实机验证）
+- **整体状态**：✅ **原生 USB4 / 雷电 4 双口 40 Gbps PCIe 隧道（实测裸盘读 `1802.3 MB/s`）+ 热插拔/换口 + 冷启动/重启免拔插 + 纯 MSI 事件驱动低功耗模式 + 全场景 S0ix 深度低功耗（冷启与热拔出后均达 `SLP_S0 98%–99.9%`）睡眠/唤醒 + macOS「系统信息 → 雷雳/USB4」原生显示 + 原生「雷雳网桥 (`bridge0`)」自动注册 + Intel 11 代～Panther Lake 统一多平台映射表全部单机实机验收通过**（`main` 稳定版 `v0.8.0`；当前 EFI 运行 `feat/thunderboltip` `v0.9.0-beta` SHA-256 `85591ad76636`，等待社区双机雷电直连复测后合入 `main`）
 - **硬件对象**：
   - Intel Lunar Lake-M 集成 Thunderbolt 4 / USB4 Native Host Interface（NHI）：`TDM0@D,2`（PCI `8086:a833`，Class `0c0340`，Host Router `8087:a000`，USB4 v2 `ver=0x20`，13 端口）
   - 两个全功能 Type-C 雷电 4 接口：
@@ -76,12 +78,12 @@
 
 ## 2. 本次涉及的 EFI 改动概述
 
-- **新增/更新驱动**：`/Volumes/OC/EFI/OC/Kexts/OpenUSB4.kext`（Bundle ID：`io.github.yuanshuai2017.OpenUSB4`，版本 `0.8.0`，二进制 SHA-256 前 12 位：`8c45fced97af`；旧版备份于 `LNLUSB4.kext.bak.v0.7.2`）。
+- **新增/更新驱动**：`/Volumes/OC/EFI/OC/Kexts/OpenUSB4.kext`（Bundle ID：`io.github.yuanshuai2017.OpenUSB4`，版本 `0.9.0`，当前为 `feat/thunderboltip` 分支测试版，二进制 SHA-256 前 12 位：`85591ad76636`；`v0.8.0` 稳定版备份于 `OpenUSB4.kext.bak.v0.8.0`）。
 - **`EFI/OC/config.plist`**：
-  - `Kernel -> Add`：已切换并启用 `OpenUSB4.kext`（无外部第三方 kext 依赖，仅依赖系统 `IOACPIFamily`、`IOPCIFamily` 及 KPI）；
+  - `Kernel -> Add`：已启用 `OpenUSB4.kext`（无外部第三方 kext 依赖，仅依赖系统 `IOACPIFamily`、`IOPCIFamily`、`IONetworkingFamily` 及 KPI）；
   - 其余 `ACPI`（含 `SSDT-XOSI.aml`）、`DeviceProperties`、`NVRAM -> boot-args` **均未改动**；
   - 升级前 `config.plist` 备份位于 `/Volumes/OC/EFI/OC/config.plist.bak.before_openusb4`（同步总仓时按 `SYNC_GUIDE.md` 排除 `*.bak*`）。
-- **紧急关闭开关**：驱动 `probe()` 内置 `-openusb4_off`（并向下兼容旧参数 `-lnlusb4_off`），必要时在 `boot-args` 加入即可完全跳过加载。
+- **紧急关闭开关**：驱动 `probe()` 内置 `-openusb4_off`（并向下兼容旧参数 `-lnlusb4_off`），另内置 `-openusb4_nonet` 可单独关闭雷雳网桥 / ThunderboltIP 虚拟网卡。
 - **系统盘零侵入**：全程通过 OpenCore EFI 注入，未执行 `kmutil load`，未修改系统盘或 AuxKC。
 
 ---
@@ -95,7 +97,10 @@
   - `/Users/yuanshuai/Desktop/thunderbolt/TBReportNodes.cpp`
   - `/Users/yuanshuai/Desktop/thunderbolt/OpenUSB4.hpp`
   - `/Users/yuanshuai/Desktop/thunderbolt/OpenUSB4.cpp`
+  - `/Users/yuanshuai/Desktop/thunderbolt/XDomain.cpp`
+  - `/Users/yuanshuai/Desktop/thunderbolt/TBNetwork.hpp`
+  - `/Users/yuanshuai/Desktop/thunderbolt/TBNetwork.cpp`
   - `/Users/yuanshuai/Desktop/thunderbolt/OpenUSB4_info.c`
   - `/Users/yuanshuai/Desktop/thunderbolt/Info.plist`
   - `/Users/yuanshuai/Desktop/thunderbolt/Makefile`
-- **编译产物**：`/Users/yuanshuai/Desktop/thunderbolt/build/OpenUSB4.kext`（与真机 `/Volumes/OC/EFI/OC/Kexts/OpenUSB4.kext` 一致，SHA-256 `8c45fced97af`）
+- **编译产物**：`/Users/yuanshuai/Desktop/thunderbolt/build/OpenUSB4.kext`（与真机 `/Volumes/OC/EFI/OC/Kexts/OpenUSB4.kext` 一致，SHA-256 `85591ad76636`）

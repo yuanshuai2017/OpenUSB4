@@ -28,12 +28,11 @@
 - **macOS 原生「系统信息 → 雷雳/USB4」显示（`SPThunderboltDataType`）**：
   - 在不触发系统 `IOThunderboltFamily` 冲突的前提下，发布原生 `IOThunderboltController` / `IOThunderboltSwitchUSB4` / `IOThunderboltPort` 拓扑节点，实时展示 `UID`、`Domain UUID`、插孔状态与 `40 Gb/s` 协商速率
 - **紧急关闭开关**：
-  - 必要时在 `boot-args` 中加入 `-openusb4_off`（同时向下兼容旧参数 `-lnlusb4_off`）即可完全跳过驱动加载
-
-- **雷雳网桥**:
-  - 参照linux源码中雷电相关驱动，把网桥相关功能移植到本驱动，目前先注册成普通以太网方式，而不是雷电网卡，因此暂时不会出现雷雳网桥
-  - 支持冷启动、热插拔、睡眠唤醒
-  - 链路状态正常，双端ping 0.6ms左右，使用 iperf3 4路测速 本地接收18.3G/S，本机发送15.8G/s
+  - 必要时在 `boot-args` 中加入 `-openusb4_off`（兼容旧参数 `-lnlusb4_off`）即可完全跳过驱动加载
+  - 加入 `-openusb4_nonet` 可仅关闭雷雳网桥 / ThunderboltIP 虚拟网卡，保留 USB4 PCIe 隧道功能
+- **原生「雷雳网桥 (`bridge0`)」与 ThunderboltIP 点对点高速网络**：
+  - 通过轻量 `AppleThunderboltIPPort` 父类与 `IOBuiltin` / `IOLocation` 属性将控制器注册为内置雷雳网卡（**「雷雳 1」/「雷雳 2」**），macOS `configd` 首次识别后会自动创建原生 **「雷雳网桥 (`bridge0`)」**（自动继承 `TSO4`）
+  - 同时支持 **固件 ICM 模式**（11 代 Tiger Lake，由 [@qqaoshi888](https://github.com/qqaoshi888) 贡献并双机实测冷启动/热插拔/睡眠唤醒正常，双端 ping 约 `0.6 ms`，`iperf3` 4 路本机接收 **`18.3 Gbps`**、发送 **`15.8 Gbps`**）与 **软件连接管理器（SW CM）原生 XDomain + 双向 DMA Hop 隧道**（覆盖 11 代 ～ 酷睿 Ultra 2/3 代；已在 Lunar Lake 上通过单机 `bridge0`、唤醒与 `98.2%` S0ix 零回归验证，SW CM 双机直连压测正在 `feat/thunderboltip` 分支招募社区实测）
 
 ## 支持平台列表
 
@@ -44,7 +43,7 @@
 | **Alder Lake**（12 代） | `463e`、`466d` | `466e`、`463f`、`462f`、`461f` | ✅ 已实机验证（`463e`，i7-12700H，macOS 26.7.3） |
 | **Meteor Lake-M** | `7eb2` | `7eb4`、`7eb5` | 已内置（待社区实机反馈） |
 | **Raptor Lake**（13/14 代） | `a73e`、`a76d` | `a76e`、`a73f`、`a72f`、`a71f` | 已内置（待社区实机反馈） |
-| **Tiger Lake**（11 代 UP3/UP4/H） | `9a1b`、`9a1d`、`9a1f`、`9a21` | `9a23`～`9a29` / `9a2b`～`9a31` | 已内置（待社区实机反馈） |
+| **Tiger Lake**（11 代 UP3/UP4/H） | `9a1b`、`9a1d`、`9a1f`、`9a21` | `9a23`～`9a29` / `9a2b`～`9a31` | ✅ 已实机验证（ICM + 雷雳网络 PR #4；`feat/thunderboltip` 回归验证中） |
 | **Panther Lake-M/P**（酷睿 Ultra 3 代） | `e333`、`e334`、`e433`、`e434` | `e34e`/`e34f`/`e360`/`e337`、`e44e`/`e44f`/`e460`/`e437` | 已内置（待社区实机反馈） |
 
 ## 编译方法
@@ -74,15 +73,18 @@ make clean && make MACOS_MIN=26.5
 | 文件 | 职责说明 |
 | --- | --- |
 | `USB4Regs.hpp` | 统一 Intel NHI/TRP 平台映射表（`kUSB4PlatformTable`）、NHI MMIO / PCI 寄存器、USB4 Router/Port/Lane/PCIe 配置空间定义、CRC-32C 校验与 Hop 路径构造器 |
-| `OpenUSB4.hpp` / `OpenUSB4.cpp` | 核心 `IOService` 驱动：ACPI `_PS0`/`_OSC`、Control Ring 0、主/下游路由器管理、双通道绑定、PCIe 隧道、热插拔、DPR 冷启动恢复与 S0ix 电源管理 |
+| `OpenUSB4.hpp` / `OpenUSB4.cpp` | 核心 `IOService` 驱动：ACPI `_PS0`/`_OSC`、SW CM 与 Tiger Lake ICM 双模式接管、Control Ring 0、主/下游路由器管理、双通道绑定、PCIe 与 DMA Hop 隧道、热插拔、DPR 冷启动恢复与 S0ix 电源管理 |
+| `XDomain.cpp` | XDomain 协议发现（`UUID_REQUEST`/`UUID_RESPONSE`、属性交换）、ThunderboltIP 登录/登出与分片重组、Ring 1 高速数据面及 SW CM / ICM 双模式隧道编排 |
+| `TBNetwork.hpp` / `TBNetwork.cpp` | `AppleThunderboltIPPort` 父类与 `TBNetController`（`IOEthernetController`、`IOBuiltin`/`IOLocation`、IPv4 TSO），支持 macOS 自动生成原生「雷雳网桥 (`bridge0`)」 |
 | `TBReportNodes.hpp` / `TBReportNodes.cpp` | 面向 macOS `SPThunderboltReporter` 的轻量级原生 `IOThunderbolt*` 节点实现 |
 | `OpenUSB4_info.c` / `Info.plist` | 内核扩展入口元数据（`io.github.yuanshuai2017.OpenUSB4`）与 PCI 匹配字典 |
 | `STATUS.md` | 详细的实机开发进度日志与 EFI 同步说明 |
 
 ## 当前支持范围与已知限制
 
-- **已实机验证**：USB4 链路管理、40 Gbps 双通道绑定、单级（`Depth = 1`）PCIe 隧道、双口热插拔/换插、冷启动/重启免拔插、S0ix 睡眠唤醒、原生「系统信息 → 雷雳/USB4」展示。
-- **尚未实现（按需扩展）**：USB4 内部 DisplayPort 隧道（注：Type-C DP Alt Mode 走独立物理通道不受影响）、USB4 XDomain（雷电点对点网络）以及多级菊花链（`Depth >= 2`）。
+- **已实机验证**：USB4 链路管理、40 Gbps 双通道绑定、单级（`Depth = 1`）PCIe 隧道、双口热插拔/换插、冷启动/重启免拔插、S0ix 睡眠唤醒、原生「系统信息 → 雷雳/USB4」展示、原生「雷雳网桥 (`bridge0`)」自动注册以及 Tiger Lake ICM 雷雳网络（`18.3 Gbps` RX / `15.8 Gbps` TX）。
+- **实验性（待社区双机实测）**：12 代 ～ Panther Lake SW CM 模式下的 XDomain + 双向 DMA Hop 雷雳网桥双机直连通信，以及注册为原生 `bridge0` 后的多路 `iperf3` 吞吐复测。
+- **尚未实现（按需扩展）**：USB4 内部 DisplayPort 隧道（注：Type-C DP Alt Mode 走独立物理通道不受影响）以及多级菊花链（`Depth >= 2`）。
 - **第三方显卡驱动兼容说明**：若使用第三方 NVIDIA 驱动（如 NullMoth `NVRM`/`NVAccel`）且独显与雷电根端口同属 `PC00`，热插拔或唤醒触发 `IOPCIFamily` 重配置同桥 Root Port 时可能引发显卡挂死，该问题已在 [nullmoth/nvidia-macos-driver#769](https://github.com/nullmoth/nvidia-macos-driver/issues/769) 跟踪。
 
 ## 扩展更多平台指南
@@ -102,11 +104,12 @@ make clean && make MACOS_MIN=26.5
 ### 3. 移植前自检注意事项
 
 - **确认系统未加载苹果自带 `IOThunderboltFamily`**（执行 `kextstat | grep IOThunderbolt`）：`TBReportNodes.cpp` 定义了 `IOThunderboltController` / `IOThunderboltSwitchUSB4` / `IOThunderboltPort` 供系统信息原生识别；若你的机器（常见于 10 代 Ice Lake 或台式机独立雷电卡）已经加载了官方 `IOThunderboltFamily.kext`，需要关闭或重命名 `TBReportNodes` 以免发生内核类名冲突。
-- **仅支持 SW CM（软件连接管理器）**：老款强制运行在固件 ICM 模式的独立雷电 3 控制器（如 Alpine Ridge / Titan Ridge）架构不同，不适用本驱动。
+- **支持 SW CM 与 Tiger Lake ICM**：支持 Intel 11 代 ～ 酷睿 Ultra 2/3 代集成雷电 4 / USB4（SW CM）以及 Tiger Lake 固件 ICM 模式；更老的独立雷电 3 控制器（如 Alpine Ridge / Titan Ridge）架构不同，不适用本驱动。
 - **调试安全建议**：在新平台测试时请保留 OpenCore 引导项中的 `-openusb4_off` 应急关闭开关，并始终通过 OpenCore EFI 注入，切勿使用 `kmutil load` 写入系统 AuxKC。
 
 ## 贡献者与致谢
 
+- [@qqaoshi888](https://github.com/qqaoshi888) —— 11 代 Tiger Lake 固件 ICM 适配与参照 Linux 移植的 ThunderboltIP 雷雳网络核心实现（双机实测 `18.3 Gbps` RX / `15.8 Gbps` TX，PR #4）。
 - [@daliansky](https://github.com/daliansky) —— Arrow Lake-S（Z890）实机适配与验证、macOS 15 OpenCore prelink `___cxa_atexit` 修复、移除无用 TX 中断标志以及下游热插拔 `NOTIFY_ACK` 防风暴修复（PR #2）。
 - [@bmwisbmw](https://github.com/bmwisbmw) —— 12 代 Alder Lake（`8086:463e`）实机验证与 NullMoth 兼容性排查反馈（Issue #1）。
 
