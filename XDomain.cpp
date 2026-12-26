@@ -236,14 +236,18 @@ void OpenUSB4::xdomainBuildPropertyBlock() {
 // generates a new XDomain UUID on every boot.
 void OpenUSB4::tbipComputeStableMac() {
     uint16_t did = fPCIDevice ? fPCIDevice->configRead16(kIOPCIConfigDeviceID) : 0x9a1bU;
-    uint8_t phyPort = (did == 0x9a1dU) ? 2U : 1U;
+    uint8_t devFn = fPCIDevice
+        ? static_cast<uint8_t>(((fPCIDevice->getDeviceNumber() & 0x1fU) << 3) |
+                               (fPCIDevice->getFunctionNumber() & 0x7U))
+        : 0U;
+    uint8_t portIdx = static_cast<uint8_t>((devFn & 0x7U) + 1U);
     uint32_t uuidWords[4];
     uuidWords[0] = (0x8087U << 16) | did;
-    uuidWords[1] = (static_cast<uint32_t>(did) << 16) | phyPort;
+    uuidWords[1] = (static_cast<uint32_t>(did) << 16) | devFn;
     uuidWords[2] = 0x4f555334U; // 'OU40'
     uuidWords[3] = 0xffffffffU;
     uint32_t hash = tbJhash2(uuidWords, 0);
-    fXdLocalMac[0] = static_cast<uint8_t>((phyPort << 4) | 0x02U);
+    fXdLocalMac[0] = static_cast<uint8_t>((static_cast<uint32_t>(portIdx) << 4) | 0x02U);
     memcpy(&fXdLocalMac[1], &hash, 4);
     hash = tbJhash2(uuidWords, hash);
     fXdLocalMac[5] = static_cast<uint8_t>(hash & 0xffU);
@@ -1089,7 +1093,7 @@ void OpenUSB4::xdomainHandlePacket(uint8_t pdf, const uint32_t *beWords, uint32_
         case TBXDP_LINK_STATE_STATUS_REQ:
             // Linux tb_xdp_schedule_request(): defer to workqueue; our
             // xdomainTimerFired() is the workqueue equivalent.
-            fXdPendLinkReq = type;
+            fXdPendLinkReq = static_cast<uint8_t>(type);
             fXdPendLinkSeq = seq;
             fXdPendLinkRoute = route;
             fXdPendLinkLen = len;
@@ -1098,7 +1102,7 @@ void OpenUSB4::xdomainHandlePacket(uint8_t pdf, const uint32_t *beWords, uint32_
             }
             break;
         case TBXDP_LINK_STATE_CHANGE_REQ:
-            fXdPendLinkReq = type;
+            fXdPendLinkReq = static_cast<uint8_t>(type);
             fXdPendLinkSeq = seq;
             fXdPendLinkTlw = len > 32 ? host[32] : 0;
             fXdPendLinkTls = len > 33 ? host[33] : 0;

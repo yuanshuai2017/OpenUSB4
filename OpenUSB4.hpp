@@ -93,6 +93,8 @@ private:
     bool     fRingsStarted;
     bool     fUseZeroSof;
     bool     fIcmMode;
+    bool     fNativeUsb4Granted;
+    bool     fNetEnabled;
     uint8_t  fIcmMsiVector;
     uint32_t fPlatOscSupport;
     uint8_t  fIcmProtoVersion;

@@ -36,18 +36,6 @@ bool TBNetController::init(OSDictionary *dictionary) {
     fLastRxEtherType = 0;
     fLastRxMbufLen = 0;
     fLastRxPkthdrLen = 0;
-    fLastRxDeliverNs = 0;
-    fLastRxSubmitDoneNs = 0;
-    fLastRxFlushDoneNs = 0;
-    fLastTxCallNs = 0;
-    fLastTxOkNs = 0;
-    fLastTxEarlyDropNs = 0;
-    fLastPubTxCallNs = 0;
-    fLastPubTxOkNs = 0;
-    fLastPubRxDeliverNs = 0;
-    fLastPubRxSubmitDoneNs = 0;
-    fLastPubRxFlushDoneNs = 0;
-    fLastPubTxEarlyDropNs = 0;
     fLastStatsPublishNs = 0;
     fLastStatsRxPackets = 0;
     fLastStatsTxPackets = 0;
@@ -378,52 +366,15 @@ void TBNetController::deliverRx(const uint8_t *data, uint32_t len) {
     if (len > fRxMaxLen) {
         fRxMaxLen = len;
     }
-    clock_get_uptime(&fLastRxDeliverNs);
     // Third argument (options) MUST be 0: kInputOptionQueuePacket (1) parks
-    // every RX packet in IONetworkInterface's input queue. Keep the explicit
-    // flushInputQueue() that the verified <1ms v0.9.28 build used; with
-    // options = 0 it returns 0 when the queue is empty, but ensures any
-    // queued packet is handed off immediately on every poll.
+    // every RX packet in IONetworkInterface's input queue.
     fInSubmitRet = fInterface->inputPacket(m, len, 0);
-    // v0.9.57 timing probes: bracket inputPacket() and flushInputQueue()
-    // separately so capture can tell whether the ~1s delay happens before
-    // outputPacket(), inside the DMA/RX path, or after RX submission.
-    clock_get_uptime(&fLastRxSubmitDoneNs);
     fInFlushTotal += fInterface->flushInputQueue();
-    clock_get_uptime(&fLastRxFlushDoneNs);
 }
 
 void TBNetController::publishStats() {
     if (!fOwner) {
         return;
-    }
-    // v0.9.57 timing probes must not be delayed by the 20 ms stats throttle:
-    // publish each monotonic timestamp on its first change after the last
-    // published value, so userspace mach_absolute_time() can align to the
-    // exact driver TX/RX points on every single ping.
-    if (fLastTxCallNs && fLastTxCallNs != fLastPubTxCallNs) {
-        fOwner->setProperty("Stage7_OutCallNs", fLastTxCallNs, 64);
-        fLastPubTxCallNs = fLastTxCallNs;
-    }
-    if (fLastTxOkNs && fLastTxOkNs != fLastPubTxOkNs) {
-        fOwner->setProperty("Stage7_OutOkNs", fLastTxOkNs, 64);
-        fLastPubTxOkNs = fLastTxOkNs;
-    }
-    if (fLastRxDeliverNs && fLastRxDeliverNs != fLastPubRxDeliverNs) {
-        fOwner->setProperty("Stage7_InDeliverNs", fLastRxDeliverNs, 64);
-        fLastPubRxDeliverNs = fLastRxDeliverNs;
-    }
-    if (fLastRxSubmitDoneNs && fLastRxSubmitDoneNs != fLastPubRxSubmitDoneNs) {
-        fOwner->setProperty("Stage7_InSubmitDoneNs", fLastRxSubmitDoneNs, 64);
-        fLastPubRxSubmitDoneNs = fLastRxSubmitDoneNs;
-    }
-    if (fLastRxFlushDoneNs && fLastRxFlushDoneNs != fLastPubRxFlushDoneNs) {
-        fOwner->setProperty("Stage7_InFlushDoneNs", fLastRxFlushDoneNs, 64);
-        fLastPubRxFlushDoneNs = fLastRxFlushDoneNs;
-    }
-    if (fLastTxEarlyDropNs && fLastTxEarlyDropNs != fLastPubTxEarlyDropNs) {
-        fOwner->setProperty("Stage7_OutEarlyDropNs", fLastTxEarlyDropNs, 64);
-        fLastPubTxEarlyDropNs = fLastTxEarlyDropNs;
     }
     uint64_t now = 0;
     clock_get_uptime(&now);
@@ -464,7 +415,6 @@ UInt32 TBNetController::outputPacket(mbuf_t m, void *param) {
     if (!m) {
         return kIOReturnOutputSuccess;
     }
-    clock_get_uptime(&fLastTxCallNs);
     mbuf_tso_request_flags_t tsoReq = 0;
     uint32_t tsoMss = 0;
     if (mbuf_get_tso_requested(m, &tsoReq, &tsoMss) != 0) {
@@ -476,9 +426,6 @@ UInt32 TBNetController::outputPacket(mbuf_t m, void *param) {
         if (l) totalLen += static_cast<uint32_t>(l);
     }
     if (!fOwner || !fLinkUp || totalLen < 14 || totalLen > 65522) {
-        // v0.9.57 diagnostic: record early drops (e.g. link down) so timing
-        // capture can distinguish "never queued" from "stuck in output queue".
-        clock_get_uptime(&fLastTxEarlyDropNs);
         freePacket(m);
         return kIOReturnOutputSuccess;
     }
@@ -502,9 +449,6 @@ UInt32 TBNetController::outputPacket(mbuf_t m, void *param) {
         // Linux netif_stop_queue() + NETDEV_TX_BUSY -> keep mbuf for retry
         fTxStalls++;
         if (getOutputQueue()) {
-            // v0.9.57: no RX poll will follow if this packet is stalled;
-            // publish the TX entry timestamp so capture can see the stall.
-            publishStats();
             return kIOReturnOutputStall;
         }
         freePacket(m);
@@ -512,7 +456,6 @@ UInt32 TBNetController::outputPacket(mbuf_t m, void *param) {
     }
     if (ret == 0) {
         fTxPackets++;
-        clock_get_uptime(&fLastTxOkNs);
     } else {
         fTxDrops++;
     }

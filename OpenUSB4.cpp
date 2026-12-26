@@ -50,6 +50,8 @@ bool OpenUSB4::init(OSDictionary *dict) {
     fRingsStarted = false;
     fUseZeroSof = true; // Match Windows Usb4HostRouter.sys (SOF=0, EOF=PDF)
     fIcmMode = false;
+    fNativeUsb4Granted = false;
+    fNetEnabled = true;
     fIcmMsiVector = 0;
     fPlatOscSupport = 0;
     fIcmProtoVersion = 0;
@@ -612,6 +614,9 @@ void OpenUSB4::negotiateUSB4OSC() {
                     const uint32_t *o = reinterpret_cast<const uint32_t *>(od->getBytesNoCopy());
                     publishHexProp("Stage3_USB4OSC_Q0_Sts", o[0], 32);
                     publishHexProp("Stage3_USB4OSC_Q0_Ctrl", o[2], 32);
+                    if ((o[0] & ~0x1U) == 0 && (o[2] & 0x0fU) != 0) {
+                        fNativeUsb4Granted = true;
+                    }
                 }
             }
             OSSafeReleaseNULL(res);
@@ -753,9 +758,9 @@ void OpenUSB4::reprogramControlRings() {
     writeMMIO32(NHI_REG_TX_OPTIONS_BASE + 4, 0);
     writeMMIO32(NHI_REG_TX_OPTIONS_BASE + 0, NHI_RING_FLAG_ENABLE | NHI_RING_FLAG_RAW);
 
-    // --- ring_interrupt_active(tx, true): TX interrupt index = hop = 0 ---
+    // Keep TX0 interrupt masked (ensureControlTxSlot polls COMPLETED in RAM;
+    // unmasking TX0 causes spurious MSIs on every control packet).
     programRingInterruptVector(0);
-    writeMMIO32(NHI_REG_RING_INTERRUPT_BASE, readMMIO32(NHI_REG_RING_INTERRUPT_BASE) | 1U);
 
     // --- tb_ring_start(ctl->rx) ---
     writeMMIO32(NHI_REG_RX_RING_BASE + 0, static_cast<uint32_t>(fRxRingPhys & 0xffffffffULL));
@@ -1083,9 +1088,10 @@ bool OpenUSB4::txControlPacket(uint8_t pdf, const uint32_t *beWords, uint32_t wo
 
     fTxRing[slot].phys = fTxBufPhys + static_cast<uint64_t>(slot) * CTRL_FRAME_SIZE;
     fTxRing[slot].time = 0;
-    // Linux ring_write_descriptors(): POSTED | INTERRUPT for both TX and RX.
+    // Omit NHI_DESC_FLAG_INTERRUPT on control TX0 to avoid spurious MSIs (TX
+    // completion is reclaimed by polling COMPLETED in ensureControlTxSlot()).
     fTxRing[slot].meta = nhiMakeDescMeta(totalBytes, pdf, sofVal,
-                                         NHI_DESC_FLAG_POSTED | NHI_DESC_FLAG_INTERRUPT);
+                                         NHI_DESC_FLAG_POSTED);
     memoryBarrier();
 
     fTxHead = (fTxHead + 1) % CTRL_TX_RING_SIZE;
@@ -2253,6 +2259,10 @@ void OpenUSB4::discoverTRPBridges() {
     uint16_t wantDid0 = plat->trpDid0;
     uint16_t wantDid1 = plat->trpDid1;
 
+    IOPCIDevice *fallbackDevs[MAX_USB4_PORTS] = {nullptr};
+    uint16_t fallbackDids[MAX_USB4_PORTS] = {0};
+    uint8_t fallbackCount = 0;
+
     OSIterator *iter = parent->getChildIterator(gIOServicePlane);
     if (!iter) {
         return;
@@ -2268,21 +2278,37 @@ void OpenUSB4::discoverTRPBridges() {
         if (vid != plat->vendorId) {
             continue;
         }
-        // Tiger Lake-LP uses two NHI functions (9a1b / 9a1d) whose TRP IDs
-        // interleave across slots (e.g. 9a1b <-> 9a25, 9a1d <-> 9a27), so do
-        // not require a strict trpDid0==slot0 / trpDid1==slot1 pairing.
-        if ((wantDid0 != 0 && did == wantDid0) || (wantDid1 != 0 && did == wantDid1)) {
-            for (uint8_t i = 0; i < fPortCount && i < MAX_USB4_PORTS; i++) {
-                if (!fPorts[i].trpBridge) {
-                    dev->retain();
-                    fPorts[i].trpBridge = dev;
-                    LOG("TRP: matched 0x%04x for slot %u", did, i);
-                    break;
-                }
-            }
+        // Pass 1: strict slot0=trpDid0 / slot1=trpDid1 pairing (preserves exact
+        // receptacle-to-TRP mapping on Lunar Lake / Arrow Lake / Alder Lake).
+        if (wantDid0 != 0 && did == wantDid0 && fPortCount >= 1 && !fPorts[0].trpBridge) {
+            dev->retain();
+            fPorts[0].trpBridge = dev;
+        } else if (wantDid1 != 0 && did == wantDid1 && fPortCount >= 2 && !fPorts[1].trpBridge) {
+            dev->retain();
+            fPorts[1].trpBridge = dev;
+        } else if (((wantDid0 != 0 && did == wantDid0) || (wantDid1 != 0 && did == wantDid1)) &&
+                   fallbackCount < MAX_USB4_PORTS) {
+            // Pass 2 fallback for platforms like Tiger Lake-LP where only one
+            // interleaved TRP function is present per NHI.
+            dev->retain();
+            fallbackDevs[fallbackCount] = dev;
+            fallbackDids[fallbackCount] = did;
+            fallbackCount++;
         }
     }
     iter->release();
+
+    for (uint8_t k = 0; k < fallbackCount; k++) {
+        for (uint8_t i = 0; i < fPortCount && i < MAX_USB4_PORTS; i++) {
+            if (!fPorts[i].trpBridge) {
+                fPorts[i].trpBridge = fallbackDevs[k];
+                fallbackDevs[k] = nullptr;
+                LOG("TRP: fallback matched 0x%04x for slot %u", fallbackDids[k], i);
+                break;
+            }
+        }
+        OSSafeReleaseNULL(fallbackDevs[k]);
+    }
 
     char trpInfo[64];
     snprintf(trpInfo, sizeof(trpInfo), "slot0=%u slot1=%u",
@@ -3276,23 +3302,17 @@ bool OpenUSB4::bringUpDownstreamPCIe(USB4PortSlot *slot) {
 }
 
 bool OpenUSB4::configureHostRouter(uint32_t sw[7], uint8_t upstreamPort) {
-    // Linux tb_switch_configure() (switch.c:2625-2676):
-    //   sw->config.enabled = 1;
-    //   sw->config.plug_events_delay = 0xff;
-    //   if (usb4_switch_version(sw) < 2) cmuv = ROUTER_CS_4_CMUV_V1 (0x10)
-    //   else                             cmuv = ROUTER_CS_4_CMUV_V2 (0x20)
-    //   write dwords ROUTER_CS_1..ROUTER_CS_4 from sw->config
-    // usb4_switch_version() = FIELD_GET(GENMASK(7,5), thunderbolt_version)
+    // Matches Linux tb_switch_alloc() + tb_switch_configure():
+    // ROUTER_CS_4[31:24] = USB4 Version (0x10 = v1.0, 0x20 = v2.0).
     uint8_t hrVer = static_cast<uint8_t>((sw[4] >> 24) & 0xffU);
-    unsigned int usb4ver = (hrVer & 0xe0U) >> 5;
-    uint8_t cmuv = (usb4ver < 2U) ? 0x10U : 0x20U; // ROUTER_CS_4_CMUV_V1 / V2
+    uint8_t cmuv  = (hrVer >= 0x20U) ? USB4_VERSION_2_0 : USB4_VERSION_1_0;
     fHostVer = hrVer;
 
     uint32_t newSw[4];
-    newSw[0] = (sw[1] & ~(0x3fU << 8))
-             | ((static_cast<uint32_t>(upstreamPort) & 0x3fU) << 8); // ROUTER_CS_1 upstream_port_number
-    newSw[1] = sw[2];                                               // ROUTER_CS_2 route_lo (unchanged)
-    newSw[2] = (sw[3] & 0x7fffffffU) | USB4_ROUTER_CS_3_V;           // ROUTER_CS_3 route_hi + enabled=1
+    newSw[0] = (sw[1] & ~((0x3fU << 8) | (0x7U << 20)))
+             | ((static_cast<uint32_t>(upstreamPort) & 0x3fU) << 8); // ROUTER_CS_1: upstream_port, depth=0
+    newSw[1] = 0;                                                    // ROUTER_CS_2: route_lo = 0
+    newSw[2] = USB4_ROUTER_CS_3_V;                                   // ROUTER_CS_3: route_hi = 0, enabled = 1
     newSw[3] = (sw[4] & 0xffff0000U) | (static_cast<uint32_t>(cmuv) << 8) | 0xffU; // ROUTER_CS_4
 
     bool wrote = cfgWrite(0, kUSB4SpaceSwitch, 0, USB4_ROUTER_CS_1, 4, newSw, 300);
@@ -3345,10 +3365,11 @@ void OpenUSB4::publishLinkDiagnostics(const char *tag) {
         if (pos >= static_cast<int>(sizeof(buf)) - 1 || !port || !capOff) {
             return;
         }
+        size_t rem = sizeof(buf) - static_cast<size_t>(pos);
         uint32_t lc[2] = {0, 0};
         if (!cfgRead(0, kUSB4SpacePort, port, capOff, 2, lc, 120)) {
-            int n = snprintf(buf + pos, sizeof(buf) - pos, " %s=err", name);
-            if (n > 0 && n < static_cast<int>(sizeof(buf) - pos)) pos += n;
+            int n = snprintf(buf + pos, rem, " %s=err", name);
+            if (n > 0 && static_cast<size_t>(n) < rem) pos += n;
             return;
         }
         if (outCs0) *outCs0 = lc[0];
@@ -3362,11 +3383,11 @@ void OpenUSB4::publishLinkDiagnostics(const char *tag) {
         uint32_t tWid = (lc[1] >> 4) & 0x3U;
         uint32_t ld = (lc[1] & USB4_LANE_CS_1_LD) ? 1 : 0;
         uint32_t lb = (lc[1] & USB4_LANE_CS_1_LB) ? 1 : 0;
-        int n = snprintf(buf + pos, sizeof(buf) - pos,
+        int n = snprintf(buf + pos, rem,
                          " %s:p%u st=%u(%s) spd=0x%x w=%u sup=0x%x/0x%x tgt=0x%x/%u ld=%u lb=%u",
                          name, port, st, usb4LaneStateName(st), cSpd, cWid,
                          sSpd, sWid, tSpd, tWid, ld, lb);
-        if (n > 0 && n < static_cast<int>(sizeof(buf) - pos)) pos += n;
+        if (n > 0 && static_cast<size_t>(n) < rem) pos += n;
     };
 
     for (uint8_t i = 0; i < fPortCount && i < MAX_USB4_PORTS; i++) {
@@ -3393,16 +3414,17 @@ void OpenUSB4::publishLinkDiagnostics(const char *tag) {
             }
         }
         if (s->usb4CapOff && pos < static_cast<int>(sizeof(buf)) - 1) {
+            size_t rem = sizeof(buf) - static_cast<size_t>(pos);
             uint32_t cs18 = 0, cs19 = 0;
             (void)cfgRead(0, kUSB4SpacePort, s->lane0Port, s->usb4CapOff + USB4_PORT_CS_18, 1, &cs18, 100);
             (void)cfgRead(0, kUSB4SpacePort, s->lane0Port, s->usb4CapOff + USB4_PORT_CS_19, 1, &cs19, 100);
-            int n = snprintf(buf + pos, sizeof(buf) - pos,
+            int n = snprintf(buf + pos, rem,
                              " u4[cs18=0x%08x BE=%u TCM=%u cs19=0x%08x PC=%u DPR=%u]",
                              cs18, (cs18 & USB4_PORT_CS_18_BE) ? 1 : 0,
                              (cs18 & USB4_PORT_CS_18_TCM) ? 1 : 0,
                              cs19, (cs19 & USB4_PORT_CS_19_PC) ? 1 : 0,
                              (cs19 & USB4_PORT_CS_19_DPR) ? 1 : 0);
-            if (n > 0 && n < static_cast<int>(sizeof(buf) - pos)) pos += n;
+            if (n > 0 && static_cast<size_t>(n) < rem) pos += n;
         }
     }
 
@@ -4295,38 +4317,43 @@ bool OpenUSB4::start(IOService *provider) {
     // 3. Start Control Ring 0, configure Host Router, bring up connected/hotplug PCIe tunnels
     bool hrOk = false;
     if (initControlRings()) {
-
-        // Linux icm_firmware_init(): when ICM firmware is in NHI_FW_CM_MODE,
-        // send NHI_MAILBOX_ALLOW_ALL_DEVS before using the control ring.
-        uint32_t opMode = (readMMIO32(NHI_REG_OUTMAIL_CMD) >> 8) & 0xfU;
-        setProperty("Stage2_OPMODE", (uint64_t)opMode, 32);
-        if (opMode == NHI_FW_CM_MODE) {
-            bool mbOk = nhiMailboxCmd(NHI_MAILBOX_ALLOW_ALL_DEVS, 0);
-            setProperty("Stage2_Mailbox_AllowAll", mbOk ? "ok" : "timeout");
-        }
-
-        // Tiger Lake / Ice Lake ship with firmware ICM when ACPI _OSC does not
-        // grant native USB4 control. Perform ICM_DRIVER_READY first (matching
-        // Linux icm_driver_ready -> __icm_driver_ready) before any config reads.
-        hrOk = false;
-        if (icmInit()) {
-            LOG("start: ICM firmware ready, enumerating host router (ICM read-only)");
-            hrOk = enumerateHostRouterICM();
-        } else {
-            // Pure SW CM path (Lunar Lake / Arrow Lake with native USB4 _OSC grant)
+        if (fNativeUsb4Granted) {
+            // Pure SW CM path (Lunar Lake / Arrow Lake / Alder Lake with native USB4 _OSC grant).
+            // Never probe ICM first here: Lunar Lake sets REG_FW_STS bit 0 (0x800001a1) even in SW CM!
+            fIcmMode = false;
+            setProperty("Stage2_ICM_Mode", "sw_cm");
             fUseZeroSof = true;
             hrOk = enumerateHostRouter();
             if (!hrOk) {
-                // USB4 v1 NHI may require SOF=PDF like Linux tb_ctl_tx()
                 LOG("start: SW CM SOF=0 failed, retrying Control Ring 0 with SOF=PDF");
                 fUseZeroSof = false;
                 hrOk = enumerateHostRouter();
             }
             if (!hrOk && icmDriverReady()) {
-                LOG("start: ICM handshake ok, enumerating host router (ICM read-only)");
+                LOG("start: fallback ICM handshake ok, enumerating host router (ICM read-only)");
                 fIcmMode = true;
                 fUseZeroSof = false;
                 hrOk = enumerateHostRouterICM();
+            }
+        } else {
+            // Firmware ICM path (e.g. Tiger Lake when ACPI _OSC does not grant native USB4).
+            uint32_t opMode = (readMMIO32(NHI_REG_OUTMAIL_CMD) >> 8) & 0xfU;
+            setProperty("Stage2_OPMODE", (uint64_t)opMode, 32);
+            if (opMode == NHI_FW_CM_MODE) {
+                bool mbOk = nhiMailboxCmd(NHI_MAILBOX_ALLOW_ALL_DEVS, 0);
+                setProperty("Stage2_Mailbox_AllowAll", mbOk ? "ok" : "timeout");
+            }
+            if (icmInit()) {
+                LOG("start: ICM firmware ready, enumerating host router (ICM read-only)");
+                hrOk = enumerateHostRouterICM();
+            } else {
+                // Fallback to SW CM if firmware reports ICM disabled
+                fUseZeroSof = true;
+                hrOk = enumerateHostRouter();
+                if (!hrOk) {
+                    fUseZeroSof = false;
+                    hrOk = enumerateHostRouter();
+                }
             }
         }
         if (!hrOk) {
@@ -4336,22 +4363,30 @@ bool OpenUSB4::start(IOService *provider) {
     }
 
     // 4. Enable PCI D3hot power management & register power driver for S0ix / Sleep / Wake recovery
+    int noNetArg = 0;
+    if (PE_parse_boot_argn("-openusb4_nonet", &noNetArg, sizeof(noNetArg))) {
+        fNetEnabled = false;
+    }
     IOReturn pciPmRet = fPCIDevice->enablePCIPowerManagement(kPCIPMCSPowerStateD3);
     setProperty("Stage5_PCI_PM_D3", (pciPmRet == kIOReturnSuccess) ? "enabled" : "err");
     PMinit();
     provider->joinPMtree(this);
-    // Keep the NHI in D0 while running (otherwise IOPM can power the device
-    // down to D3hot when the TBNetController child joins the power tree)
-    changePowerStateTo(0);
+    if (fNetEnabled) {
+        // Keep NHI in D0 while running when TBNetController child joins the power tree
+        changePowerStateTo(0);
+    }
     registerPowerDriver(this, gPowerStates, 2);
-    changePowerStateToPriv(1);
+    if (fNetEnabled) {
+        changePowerStateToPriv(1);
+    }
 
     registerService();
-    // Register the virtual Ethernet port unconditionally at driver start
-    // (even with no Thunderbolt cable attached) so "Thunderbolt Bridge"
-    // exists persistently, like Apple's AppleThunderboltIPPort.
-    tbipComputeStableMac();
-    (void)createNetController();
+    if (fNetEnabled) {
+        tbipComputeStableMac();
+        (void)createNetController();
+    } else {
+        setProperty("Stage7_NetController", "disabled_boot_arg");
+    }
 
     // Linux tb_domain_add(): release tb->lock only after icm_start() has
     // created the root switch and enumerated ports, then dispatch queued
@@ -4429,28 +4464,28 @@ IOReturn OpenUSB4::setPowerState(unsigned long powerStateOrdinal, IOService * /*
                 (void)readMMIO32(NHI_REG_TX_OPTIONS_BASE);
                 fRingsStarted = false;
             }
-            // Linux pci.c:icl_nhi_suspend_noirq(): on firmware-managed S3,
-            // send ICL_LC_GO2SX through the VS_CAP_19/18 LC mailbox while the
-            // NHI is still in D0 so the firmware preserves its state.
-            bool lcOk = iclNhiLcMailboxCmd(ICL_LC_GO2SX);
-            setProperty("Stage5_LC_Mailbox", lcOk ? "go2sx_ok" : "go2sx_timeout");
-            if (!lcOk) {
-                // Fallback to Linux icl_nhi_suspend(): only drop FORCE_POWER
-                // when nothing is connected. Clearing it while a Thunderbolt
-                // device is attached destroys the firmware's XDomain context.
-                // Linux icl_nhi_is_device_connected(): check whether any
-                // device is attached before dropping FORCE_POWER. In ICM mode
-                // tunnels are owned by firmware, so fPorts[].tunnelActive can
-                // be false even with an active XDomain; fXdUp is the equivalent
-                // of a connected peer switch here.
-                bool anyTunnel = fXdUp;
-                for (uint8_t i = 0; i < fPortCount; i++) {
-                    if (fPorts[i].tunnelActive) {
-                        anyTunnel = true;
-                        break;
+            if (fIcmMode) {
+                // Linux pci.c:icl_nhi_suspend_noirq(): on firmware-managed ICM,
+                // send ICL_LC_GO2SX through VS_CAP_19/18 so firmware preserves state.
+                bool lcOk = iclNhiLcMailboxCmd(ICL_LC_GO2SX);
+                setProperty("Stage5_LC_Mailbox", lcOk ? "go2sx_ok" : "go2sx_timeout");
+                if (!lcOk) {
+                    bool anyTunnel = fXdUp;
+                    for (uint8_t i = 0; i < fPortCount; i++) {
+                        if (fPorts[i].tunnelActive) {
+                            anyTunnel = true;
+                            break;
+                        }
+                    }
+                    if (!anyTunnel && fForcePowerAsserted && fPCIDevice) {
+                        assertForcePower(false);
+                        IOSleep(10);
                     }
                 }
-                if (!anyTunnel && fForcePowerAsserted && fPCIDevice) {
+            } else {
+                // Pure SW CM (Lunar Lake / Arrow Lake / Alder Lake): always drop
+                // ForcePower before D3hot + TDM0._PS3 so PMC reaches deep S0ix.
+                if (fForcePowerAsserted && fPCIDevice) {
                     assertForcePower(false);
                     IOSleep(10);
                 }
@@ -4488,8 +4523,9 @@ IOReturn OpenUSB4::setPowerState(unsigned long powerStateOrdinal, IOService * /*
         }
         publishHexProp("Stage5_Wake_PMCSR", wakePmcsr, 16);
 
-        // Linux resume path does not re-evaluate _OSC (cold boot gates it by
-        // fPlatOscSupport BIT(18)); avoid disturbing firmware state on wake.
+        if (!fIcmMode && (fPlatOscSupport & (1U << 18))) {
+            negotiateUSB4OSC();
+        }
         IOSleep(100);
         // Linux icl_nhi_resume(): ForcePower + LTR
         assertForcePower(true);
@@ -4498,7 +4534,7 @@ IOReturn OpenUSB4::setPowerState(unsigned long powerStateOrdinal, IOService * /*
         // Linux tb_ctl_start() + tb_domain_resume_noirq()
         reprogramControlRings();
         bool hrOk = false;
-        if (readMMIO32(NHI_REG_FW_STS) & NHI_REG_FW_STS_ICM_EN) {
+        if (fIcmMode) {
             // Linux icm_complete(): re-send ICM_DRIVER_READY so firmware
             // re-enumerates switches and re-emits XDOMAIN_CONNECTED events.
             hrOk = icmInit();
@@ -4509,13 +4545,14 @@ IOReturn OpenUSB4::setPowerState(unsigned long powerStateOrdinal, IOService * /*
         // host router; release that gate (Linux icm_complete() unlock point).
         fIcmEventsBlocked = false;
         if (hrOk) {
-            dispatchDeferredIcmEvent();
+            if (fIcmMode) {
+                dispatchDeferredIcmEvent();
+            }
             (void)drainRxRing();
             // Linux tbnet_resume() + tb_xdomain_resume(): restart the XDomain
             // handshake and TBIP login with the pre-sleep identity in case the
-            // firmware did not re-emit XDOMAIN_CONNECTED. xdomainOnConnect()
-            // is idempotent and re-arms fXdTimer for the peer LOGIN exchange.
-            if (!fXdUp && fXdRoute != 0) {
+            // firmware did not re-emit XDOMAIN_CONNECTED.
+            if (fIcmMode && !fXdUp && fXdRoute != 0) {
                 xdomainOnConnect(fXdLocalUuid, fXdRemoteUuid, fXdRoute);
                 fXdBondingPossible = false; // ICM firmware owns path bonding
                 fXdState = 0;
@@ -4532,9 +4569,7 @@ IOReturn OpenUSB4::setPowerState(unsigned long powerStateOrdinal, IOService * /*
                 fPendingProbeMask = 0;
                 fBootSettling = !fIcmMode;
                 fBootSettleTicks = 0;
-                // One-shot rescan (Linux icm_rescan_work) to reconcile topology
-                // if the immediate wake handshake missed the firmware events.
-                fIcmRescanPending = (readMMIO32(NHI_REG_FW_STS) & NHI_REG_FW_STS_ICM_EN) != 0;
+                fIcmRescanPending = fIcmMode;
                 setProperty("Stage5_PowerMode", fIcmRescanPending ? "icm_rescan" : "boot_settle");
                 fPollTimer->setTimeoutMS(fIcmRescanPending ? 500 : 1500);
             }

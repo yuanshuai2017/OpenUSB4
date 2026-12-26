@@ -80,19 +80,6 @@ private:
     uint32_t fLastRxEtherType;
     uint32_t fLastRxMbufLen;
     uint32_t fLastRxPkthdrLen;
-    uint64_t fLastRxDeliverNs;
-    uint64_t fLastRxSubmitDoneNs;
-    uint64_t fLastRxFlushDoneNs;
-    uint64_t fLastTxCallNs;
-    uint64_t fLastTxOkNs;
-    uint64_t fLastTxEarlyDropNs;
-    // Last values already published to IORegistry (v0.9.57 timing probes).
-    uint64_t fLastPubTxCallNs;
-    uint64_t fLastPubTxOkNs;
-    uint64_t fLastPubRxDeliverNs;
-    uint64_t fLastPubRxSubmitDoneNs;
-    uint64_t fLastPubRxFlushDoneNs;
-    uint64_t fLastPubTxEarlyDropNs;
     uint64_t fLastStatsPublishNs;
     uint32_t fLastStatsRxPackets;
     uint32_t fLastStatsTxPackets;
