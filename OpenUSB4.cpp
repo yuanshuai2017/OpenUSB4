@@ -60,6 +60,8 @@ bool OpenUSB4::init(OSDictionary *dict) {
     bzero(fPorts, sizeof(fPorts));
     fPortCount = 0;
     fHostVer = 0;
+    fHostUpPort = 0;
+    bzero(fSwCmLocalUuid, sizeof(fSwCmLocalUuid));
     fSleeping = false;
     fWakeCount = 0;
 
@@ -771,13 +773,12 @@ void OpenUSB4::reprogramControlRings() {
     writeMMIO32(NHI_REG_RX_OPTIONS_BASE + 4, 0xffffffffU);
     writeMMIO32(NHI_REG_RX_OPTIONS_BASE + 0, NHI_RING_FLAG_ENABLE | NHI_RING_FLAG_RAW);
 
-    // --- ring_interrupt_active(rx, true): RX interrupt index = hop + hop_count ---
+    // Program RX0 interrupt vector, but keep hardware ring interrupts MASKED
+    // until enableInterruptsHardware() runs after synchronous enumeration/icmInit.
+    // Unmasking RX0 here causes wake-time MSIs to steal cfgRead() responses!
     uint32_t rxBit = fHopCount;
     programRingInterruptVector(rxBit);
-    uint32_t intReg = NHI_REG_RING_INTERRUPT_BASE + (rxBit / 32U) * 4U;
-    uint32_t intMask = readMMIO32(intReg) | (1U << (rxBit % 32U));
-    writeMMIO32(intReg, intMask);
-    publishHexProp("Stage2_RING_INT_MASK0_Init", intMask, 32);
+    publishHexProp("Stage2_RING_INT_MASK0_Init", readMMIO32(NHI_REG_RING_INTERRUPT_BASE), 32);
 
     // --- tb_ctl_rx_submit(): post RX descriptors and ring_iowrite_cons(head) ---
     // Linux ring_full(): ((head + 1) % size) == tail, so at most size - 1
@@ -1693,12 +1694,12 @@ void OpenUSB4::handleAsyncPacket(uint8_t pdf, const uint32_t *beWords, uint32_t 
                     continue;
                 }
                 if (fHotPlugTimer) {
-                    if (!unplug && !slot->tunnelActive) {
+                    if (!unplug && !slot->tunnelActive && !slot->xdomainActive) {
                         fPendingProbeMask |= (1U << i);
                         slot->hotPlugRetries = 0;
                         fHotPlugTimer->setTimeoutMS(250);
-                    } else if (unplug && slot->tunnelActive) {
-                        // Match either lane0 or lane1 unplug event to cleanly tear down tunnel
+                    } else if (unplug && (slot->tunnelActive || slot->xdomainActive || slot->xdomainProbed)) {
+                        // Match either lane0 or lane1 unplug event to cleanly tear down PCIe or XDomain
                         fPendingProbeMask |= (1U << i);
                         fHotPlugTimer->setTimeoutMS(100);
                     }
@@ -2229,6 +2230,21 @@ bool OpenUSB4::programHop(uint64_t route, uint8_t inPort, uint16_t inHop,
     return cfgWrite(route, kUSB4SpaceHops, inPort, off, 2, hop, 200);
 }
 
+bool OpenUSB4::programDmaHop(uint64_t route, uint8_t inPort, uint16_t inHop,
+                             uint16_t nextHop, uint8_t outPort, bool enable,
+                             bool isLaneIngress, uint8_t initialCredits,
+                             bool ingressFc, bool egressFc) {
+    uint32_t hop[2] = {0, 0};
+    uint16_t off = static_cast<uint16_t>(2U * inHop);
+    if (!cfgRead(route, kUSB4SpaceHops, inPort, off, 2, hop, 200)) {
+        return false;
+    }
+    usb4BuildHopEntryEx(hop, nextHop, outPort, enable, isLaneIngress,
+                        initialCredits, USB4_DMA_PRIORITY, USB4_DMA_WEIGHT,
+                        ingressFc, egressFc);
+    return cfgWrite(route, kUSB4SpaceHops, inPort, off, 2, hop, 200);
+}
+
 bool OpenUSB4::deactivateHop(uint64_t route, uint8_t inPort, uint16_t inHop) {
     uint32_t hop[2] = {0, 0};
     uint16_t off = static_cast<uint16_t>(2U * inHop);
@@ -2619,6 +2635,23 @@ void OpenUSB4::usb4PortSetConfigured(USB4PortSlot *slot, bool configured) {
         cs19 |= USB4_PORT_CS_19_PC;
     } else {
         cs19 &= ~USB4_PORT_CS_19_PC;
+    }
+    (void)cfgWrite(0, kUSB4SpacePort, slot->lane0Port, slot->usb4CapOff + USB4_PORT_CS_19, 1, &cs19, 150);
+}
+
+void OpenUSB4::usb4PortSetXDomain(USB4PortSlot *slot, bool configured) {
+    // Matches Linux drivers/thunderbolt/usb4.c:usb4_set_xdomain_configured()
+    if (!slot || slot->lane0Port == 0 || slot->usb4CapOff == 0) {
+        return;
+    }
+    uint32_t cs19 = 0;
+    if (!cfgRead(0, kUSB4SpacePort, slot->lane0Port, slot->usb4CapOff + USB4_PORT_CS_19, 1, &cs19, 150)) {
+        return;
+    }
+    if (configured) {
+        cs19 |= USB4_PORT_CS_19_PID;
+    } else {
+        cs19 &= ~USB4_PORT_CS_19_PID;
     }
     (void)cfgWrite(0, kUSB4SpacePort, slot->lane0Port, slot->usb4CapOff + USB4_PORT_CS_19, 1, &cs19, 150);
 }
@@ -3034,6 +3067,18 @@ bool OpenUSB4::bringUpDownstreamPCIe(USB4PortSlot *slot) {
             setProperty(pcieKey, adoptBuf);
             LOG("STAGE 4 PCIE TUNNEL (PREBOOT ADOPTED): %s", adoptBuf);
             return true;
+        }
+        // Linux tb_scan_port() -> tb_scan_xdomain(): when an active CL0 lane has
+        // no downstream switch reply and no pre-boot PCIe child, it may be a peer
+        // Thunderbolt/USB4 host. Configure PORT_CS_19.PID and probe XDP UUID_REQUEST.
+        if (!fIcmMode && fNetEnabled) {
+            usb4PortSetXDomain(slot, true);
+            slot->xdomainProbed = true;
+            xdomainSendUuidRequest(dsRoute);
+            setProperty(pcieKey, "xdomain_probing");
+            LOG("SW CM: P%02u has no downstream switch; probing XDomain peer (route=0x%llx)",
+                slot->lane0Port, (unsigned long long)dsRoute);
+            return false;
         }
         setProperty(pcieKey, "fail_ds_no_reply");
         return false;
@@ -3469,6 +3514,20 @@ bool OpenUSB4::enumerateHostRouterICM() {
     uint8_t upPort   = static_cast<uint8_t>((sw[1] >> 8) & 0x3fU);
     uint8_t rev      = static_cast<uint8_t>((sw[1] >> 24) & 0xffU);
     uint8_t tbVer    = static_cast<uint8_t>((sw[4] >> 24) & 0xffU);
+    fHostUpPort = upPort;
+    // Populate deterministic local XDomain UUID from Host Router VS_CAP_10/11
+    // (matches Linux icm_icl_set_uuid) so SW CM can reply to XDP UUID_REQUEST immediately.
+    if (fPCIDevice) {
+        uint32_t c10 = fPCIDevice->configRead32(NHI_CFG_VS_CAP_10);
+        uint32_t c11 = fPCIDevice->configRead32(NHI_CFG_VS_CAP_11);
+        memcpy(fSwCmLocalUuid, &c10, 4);
+        memcpy(fSwCmLocalUuid + 4, &c11, 4);
+        memset(fSwCmLocalUuid + 8, 0xff, 8);
+        if (!fXdUp) {
+            memcpy(fXdLocalUuid, fSwCmLocalUuid, 16);
+            memcpy(fXdRootUuid, fSwCmLocalUuid, 16);
+        }
+    }
     bool enabled     = (sw[3] & USB4_ROUTER_CS_3_V) != 0;
 
     setProperty("Stage2_HostRouter_Status", "ok");
@@ -3567,10 +3626,12 @@ bool OpenUSB4::enumerateHostRouter() {
     }
 
     if (!ok) {
-        LOG("enumerateHostRouter: FAILED (TX_CP=0x%08x RX_CP=0x%08x)",
+        LOG("enumerateHostRouter: FAILED (TX_CP=0x%08x RX_CP=0x%08x diag=%s)",
             readMMIO32(NHI_REG_TX_RING_BASE + 8),
-            readMMIO32(NHI_REG_RX_RING_BASE + 8));
+            readMMIO32(NHI_REG_RX_RING_BASE + 8),
+            fLastCfgDiag);
         setProperty("Stage2_HostRouter_Status", "timeout");
+        setProperty("Stage2_Fail_LastCfgDiag", fLastCfgDiag);
         publishHexProp("Stage2_Fail_TX_CP", readMMIO32(NHI_REG_TX_RING_BASE + 8), 32);
         publishHexProp("Stage2_Fail_RX_CP", readMMIO32(NHI_REG_RX_RING_BASE + 8), 32);
         publishStage2Diag("HR_Fail");
@@ -3601,6 +3662,20 @@ bool OpenUSB4::enumerateHostRouter() {
     bool enabled     = (sw[3] & USB4_ROUTER_CS_3_V) != 0;
     uint8_t cmuv     = static_cast<uint8_t>((sw[4] >> 8) & 0xffU);
     uint8_t tbVer    = static_cast<uint8_t>((sw[4] >> 24) & 0xffU);
+    fHostUpPort = upPort;
+    // Populate deterministic local XDomain UUID from Host Router VS_CAP_10/11
+    // (matches Linux icm_icl_set_uuid) so SW CM can reply to XDP UUID_REQUEST immediately.
+    if (fPCIDevice) {
+        uint32_t c10 = fPCIDevice->configRead32(NHI_CFG_VS_CAP_10);
+        uint32_t c11 = fPCIDevice->configRead32(NHI_CFG_VS_CAP_11);
+        memcpy(fSwCmLocalUuid, &c10, 4);
+        memcpy(fSwCmLocalUuid + 4, &c11, 4);
+        memset(fSwCmLocalUuid + 8, 0xff, 8);
+        if (!fXdUp) {
+            memcpy(fXdLocalUuid, fSwCmLocalUuid, 16);
+            memcpy(fXdRootUuid, fSwCmLocalUuid, 16);
+        }
+    }
 
     LOG("HOST ROUTER SUCCESS! VID=0x%04x DID=0x%04x maxPort=%u up=%u cap=0x%02x rev=0x%02x en=%u cmuv=0x%02x ver=0x%02x",
         vid, did, maxPort, upPort, firstCap, rev, enabled ? 1 : 0, cmuv, tbVer);
@@ -3671,6 +3746,9 @@ bool OpenUSB4::enumerateHostRouter() {
                          state, usb4LaneStateName(state), speed, width);
             }
             if ((p % 2 == 1) && fPortCount < MAX_USB4_PORTS) {
+                if (inHop >= 1 && inHop <= 0x3ffU) {
+                    fLocalMaxHop = inHop;
+                }
                 fPorts[fPortCount].lane0Port = p;
                 fPorts[fPortCount].lane0CapOff = laneCapOff;
                 fPorts[fPortCount].usb4CapOff = usb4CapOff;
@@ -3893,7 +3971,7 @@ void OpenUSB4::scheduleWatchdog() {
     }
     bool anyActive = false;
     for (uint8_t i = 0; i < fPortCount; i++) {
-        if (fPorts[i].tunnelActive) {
+        if (fPorts[i].tunnelActive || fPorts[i].xdomainActive) {
             anyActive = true;
             break;
         }
@@ -4107,14 +4185,24 @@ void OpenUSB4::hotPlugTimerFired(OSObject *owner, IOTimerEventSource *sender) {
                      (lc[1] >> 16) & 0xfU, (lc[1] >> 20) & 0x3fU);
             self->setProperty(stKey, stVal);
 
-            if (state == 2U && !slot->tunnelActive) {
+            if (state == 2U && !slot->tunnelActive && !slot->xdomainActive) {
                 slot->bootResetDone = true;
                 slot->hotPlugRetries = 0;
                 (void)self->bringUpDownstreamPCIe(slot);
-            } else if (state != 2U && slot->tunnelActive) {
+            } else if (state != 2U && (slot->tunnelActive || slot->xdomainActive || slot->xdomainProbed)) {
                 slot->hotPlugRetries = 0;
-                self->tearDownDownstreamPCIe(slot);
-            } else if (state == 1U && !slot->tunnelActive && slot->hotPlugRetries < 6) {
+                if (slot->tunnelActive) {
+                    self->tearDownDownstreamPCIe(slot);
+                }
+                if (slot->xdomainActive || slot->xdomainProbed) {
+                    slot->xdomainActive = false;
+                    slot->xdomainProbed = false;
+                    self->usb4PortSetXDomain(slot, false);
+                    if (self->fXdUp && (self->fXdRoute & 0x3fULL) == slot->lane0Port) {
+                        self->xdomainOnDisconnect();
+                    }
+                }
+            } else if (state == 1U && !slot->tunnelActive && !slot->xdomainActive && slot->hotPlugRetries < 6) {
                 // Link is still in TRAINING; retry shortly until it settles into CL0 or CLd
                 slot->hotPlugRetries++;
                 self->fPendingProbeMask |= (1U << i);
@@ -4194,7 +4282,7 @@ void OpenUSB4::pollTimerFired(OSObject *owner, IOTimerEventSource *sender) {
                     if (state == 1U && !slot->tunnelActive) {
                         needFastFollowup = true;
                     }
-                    if (state != slot->lastLaneState || (state == 2U && !slot->tunnelActive)) {
+                    if (state != slot->lastLaneState || (state == 2U && !slot->tunnelActive && !slot->xdomainActive && !slot->xdomainProbed)) {
                         slot->lastLaneState = state;
                         char stKey[32];
                         char stVal[64];
@@ -4203,11 +4291,21 @@ void OpenUSB4::pollTimerFired(OSObject *owner, IOTimerEventSource *sender) {
                                  state, usb4LaneStateName(state),
                                  (lc[1] >> 16) & 0xfU, (lc[1] >> 20) & 0x3fU);
                         self->setProperty(stKey, stVal);
-                        if (state == 2U && !slot->tunnelActive) {
+                        if (state == 2U && !slot->tunnelActive && !slot->xdomainActive) {
                             slot->bootResetDone = true;
                             (void)self->bringUpDownstreamPCIe(slot);
-                        } else if (state != 2U && slot->tunnelActive) {
-                            self->tearDownDownstreamPCIe(slot);
+                        } else if (state != 2U && (slot->tunnelActive || slot->xdomainActive || slot->xdomainProbed)) {
+                            if (slot->tunnelActive) {
+                                self->tearDownDownstreamPCIe(slot);
+                            }
+                            if (slot->xdomainActive || slot->xdomainProbed) {
+                                slot->xdomainActive = false;
+                                slot->xdomainProbed = false;
+                                self->usb4PortSetXDomain(slot, false);
+                                if (self->fXdUp && (self->fXdRoute & 0x3fULL) == slot->lane0Port) {
+                                    self->xdomainOnDisconnect();
+                                }
+                            }
                         }
                     }
                 }
@@ -4233,7 +4331,7 @@ void OpenUSB4::pollTimerFired(OSObject *owner, IOTimerEventSource *sender) {
 
     bool anyActive = false;
     for (uint8_t i = 0; i < self->fPortCount; i++) {
-        if (self->fPorts[i].tunnelActive) {
+        if (self->fPorts[i].tunnelActive || self->fPorts[i].xdomainActive) {
             anyActive = true;
             break;
         }
@@ -4243,7 +4341,7 @@ void OpenUSB4::pollTimerFired(OSObject *owner, IOTimerEventSource *sender) {
         self->setRx0InterruptMask(false);
         for (uint8_t i = 0; i < self->fPortCount; i++) {
             USB4PortSlot *slot = &self->fPorts[i];
-            if (!slot->tunnelActive || slot->lane0CapOff == 0) {
+            if ((!slot->tunnelActive && !slot->xdomainActive) || slot->lane0CapOff == 0) {
                 continue;
             }
             uint32_t lc[2] = {0};
@@ -4257,7 +4355,17 @@ void OpenUSB4::pollTimerFired(OSObject *owner, IOTimerEventSource *sender) {
                              state, usb4LaneStateName(state),
                              (lc[1] >> 16) & 0xfU, (lc[1] >> 20) & 0x3fU);
                     self->setProperty(stKey, stVal);
-                    self->tearDownDownstreamPCIe(slot);
+                    if (slot->tunnelActive) {
+                        self->tearDownDownstreamPCIe(slot);
+                    }
+                    if (slot->xdomainActive || slot->xdomainProbed) {
+                        slot->xdomainActive = false;
+                        slot->xdomainProbed = false;
+                        self->usb4PortSetXDomain(slot, false);
+                        if (self->fXdUp && (self->fXdRoute & 0x3fULL) == slot->lane0Port) {
+                            self->xdomainOnDisconnect();
+                        }
+                    }
                 }
             }
         }
@@ -4430,6 +4538,11 @@ IOReturn OpenUSB4::setPowerState(unsigned long powerStateOrdinal, IOService * /*
                 } else if (fPorts[i].ltrDirty) {
                     (void)resetEmptyTRPLtr(&fPorts[i], "sleep", true);
                 }
+                if (fPorts[i].xdomainActive || fPorts[i].xdomainProbed) {
+                    usb4PortSetXDomain(&fPorts[i], false);
+                    fPorts[i].xdomainActive = false;
+                    fPorts[i].xdomainProbed = false;
+                }
             }
             tbipStop();
             // Linux tb_xdomain_remove()/tbnet_suspend(): drop the pre-sleep
@@ -4531,7 +4644,11 @@ IOReturn OpenUSB4::setPowerState(unsigned long powerStateOrdinal, IOService * /*
         assertForcePower(true);
         configureLTR();
 
-        // Linux tb_ctl_start() + tb_domain_resume_noirq()
+        // Ensure IOKit interrupt source stays disabled while reprogramming rings
+        // and synchronously polling Host Router config space on wake.
+        if (fInterruptSource) {
+            fInterruptSource->disable();
+        }
         reprogramControlRings();
         bool hrOk = false;
         if (fIcmMode) {
@@ -4539,7 +4656,12 @@ IOReturn OpenUSB4::setPowerState(unsigned long powerStateOrdinal, IOService * /*
             // re-enumerates switches and re-emits XDOMAIN_CONNECTED events.
             hrOk = icmInit();
         } else {
+            fUseZeroSof = true;
             hrOk = enumerateHostRouter();
+            if (!hrOk) {
+                fUseZeroSof = false;
+                hrOk = enumerateHostRouter();
+            }
         }
         // icmInit() blocked event dispatch while we were re-enumerating the
         // host router; release that gate (Linux icm_complete() unlock point).

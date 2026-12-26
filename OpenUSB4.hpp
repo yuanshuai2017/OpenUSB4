@@ -34,6 +34,8 @@ struct USB4PortSlot {
     uint8_t      receptacleId;   // 1-based USB-C / TB4 receptacle ID (1 or 2)
     uint8_t      lastLaneState;  // Last observed Lane 0 state
     bool         tunnelActive;   // True if PCIe tunnel currently established
+    bool         xdomainProbed;  // True if SW CM probed an inter-domain peer on this slot
+    bool         xdomainActive;  // True if an active SW CM XDomain link is bound to this slot
     bool         ltrDirty;       // True if a downstream PCIe device sent LTR since last TRP reset
     bool         bootResetDone;  // One-shot cold-boot/reboot DPR recovery attempted
     uint8_t      hotPlugRetries; // Training-state retry counter for MSI hotplug events
@@ -104,6 +106,8 @@ private:
     USB4PortSlot fPorts[MAX_USB4_PORTS];
     uint8_t      fPortCount;
     uint8_t      fHostVer;
+    uint8_t      fHostUpPort;    // Host Router NHI upstream port number (e.g. 7 on Lunar Lake)
+    uint8_t      fSwCmLocalUuid[16]; // Host Router UUID (VS_CAP_10/11 + 0xffffffff x2) for SW CM XDomain
     bool         fSleeping;
     uint32_t     fWakeCount;
 
@@ -342,6 +346,7 @@ private:
     bool unlockHostPort(uint8_t port);
     bool usb4PortReset(USB4PortSlot *slot);
     void usb4PortSetConfigured(USB4PortSlot *slot, bool configured);
+    void usb4PortSetXDomain(USB4PortSlot *slot, bool configured);
     bool waitForRouterBit(uint64_t route, uint16_t regOff, uint32_t mask, uint32_t expected, uint32_t timeoutMs);
     uint8_t calcLaneCredits(uint64_t route, uint8_t lanePort, bool bonded);
     bool enableLaneBonding(USB4PortSlot *slot, uint64_t dsRoute,
@@ -351,6 +356,10 @@ private:
                     uint16_t nextHop, uint8_t outPort, bool enable,
                     bool isLaneIngress, uint8_t initialCredits,
                     bool ingressFc, bool egressFc);
+    bool programDmaHop(uint64_t route, uint8_t inPort, uint16_t inHop,
+                       uint16_t nextHop, uint8_t outPort, bool enable,
+                       bool isLaneIngress, uint8_t initialCredits,
+                       bool ingressFc, bool egressFc);
     bool deactivateHop(uint64_t route, uint8_t inPort, uint16_t inHop);
     void discoverTRPBridges();
     bool trpHasPciChildren(USB4PortSlot *slot);
@@ -395,6 +404,7 @@ private:
     void xdomainOnDisconnect();
     void xdomainBuildPropertyBlock();
     void xdomainSendPacket(uint8_t pdf, const void *hostPkt, uint32_t len);
+    void xdomainSendUuidRequest(uint64_t route);
     void xdomainSendUuidResponse(uint64_t route, uint8_t seq);
     void xdomainSendPropsResponse(uint64_t route, uint8_t seq, const uint8_t *reqHost, uint32_t reqLen);
     void xdomainSendPropsChangedResponse(uint64_t route, uint8_t seq);
@@ -427,6 +437,9 @@ private:
     bool icmApproveXDomain(uint16_t transmitPath, uint16_t transmitRing,
                            uint16_t receivePath, uint16_t receiveRing);
     bool icmDisconnectXDomain();
+    bool swCmApproveXDomain(uint16_t transmitPath, uint16_t transmitRing,
+                            uint16_t receivePath, uint16_t receiveRing);
+    bool swCmDisconnectXDomain();
 
 public:
     bool init(OSDictionary *dict = nullptr) override;

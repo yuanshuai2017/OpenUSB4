@@ -265,22 +265,30 @@ static inline uint16_t nhiDescFlags(uint32_t meta)  { return static_cast<uint16_
 #define USB4_PCI_WEIGHT             1U
 #define USB4_MIN_PCIE_CREDITS       6U
 
+// DMA / XDomain Tunnel QoS (matches Linux drivers/thunderbolt/tunnel.c)
+#define USB4_DMA_CREDITS            14U
+#define USB4_MIN_DMA_CREDITS        1U
+#define USB4_DMA_PRIORITY           5U
+#define USB4_DMA_WEIGHT             1U
+
 // Build/update Path Configuration Space (TB_CFG_HOPS) 2-DWORD entry
 // DW0: [10:0]=next_hop, [16:11]=out_port, [23:17]=initial_credits, [24]=pmps, [30:25]=0, [31]=enable
 // DW1: [3:0]=weight, [7:4]=0, [10:8]=priority, [11]=drop, [22:12]=counter, [23]=cnt_en,
 //      [24]=ing_fc, [25]=egr_fc, [26]=ing_sb, [27]=egr_sb, [28]=pending, [31:29]=0
-static inline void usb4BuildHopEntry(uint32_t hop[2],
-                                     uint16_t nextHop,
-                                     uint8_t outPort,
-                                     bool enable,
-                                     bool isLaneIngress,
-                                     uint8_t initialCredits,
-                                     bool ingressFc,
-                                     bool egressFc) {
+static inline void usb4BuildHopEntryEx(uint32_t hop[2],
+                                       uint16_t nextHop,
+                                       uint8_t outPort,
+                                       bool enable,
+                                       bool isLaneIngress,
+                                       uint8_t initialCredits,
+                                       uint8_t priority,
+                                       uint8_t weight,
+                                       bool ingressFc,
+                                       bool egressFc) {
     uint32_t dw0 = hop[0];
     uint32_t dw1 = hop[1];
 
-    // Preserve initial_credits on USB4 protocol adapters (per USB4 spec & Linux path.c)
+    // Preserve initial_credits on USB4 protocol/NHI adapters (per USB4 spec & Linux path.c:564)
     uint32_t credits = isLaneIngress ? (static_cast<uint32_t>(initialCredits) & 0x7fU)
                                      : ((dw0 >> 17) & 0x7fU);
     dw0 = (static_cast<uint32_t>(nextHop) & 0x7ffU)
@@ -290,14 +298,27 @@ static inline void usb4BuildHopEntry(uint32_t hop[2],
 
     uint32_t ingFcBit = isLaneIngress ? (ingressFc ? (1U << 24) : 0U) : (dw1 & (1U << 24));
     uint32_t ingSbBit = isLaneIngress ? 0U : (dw1 & (1U << 26));
-    dw1 = (USB4_PCI_WEIGHT & 0xfU)
-        | ((USB4_PCI_PRIORITY & 0x7U) << 8)
+    dw1 = (static_cast<uint32_t>(weight) & 0xfU)
+        | ((static_cast<uint32_t>(priority) & 0x7U) << 8)
         | ingFcBit
         | (egressFc ? (1U << 25) : 0U)
         | ingSbBit;
 
     hop[0] = dw0;
     hop[1] = dw1;
+}
+
+static inline void usb4BuildHopEntry(uint32_t hop[2],
+                                     uint16_t nextHop,
+                                     uint8_t outPort,
+                                     bool enable,
+                                     bool isLaneIngress,
+                                     uint8_t initialCredits,
+                                     bool ingressFc,
+                                     bool egressFc) {
+    usb4BuildHopEntryEx(hop, nextHop, outPort, enable, isLaneIngress,
+                        initialCredits, USB4_PCI_PRIORITY, USB4_PCI_WEIGHT,
+                        ingressFc, egressFc);
 }
 
 // USB4 Control Packet PDF types (enum tb_cfg_pkg_type)

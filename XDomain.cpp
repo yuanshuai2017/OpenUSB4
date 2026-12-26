@@ -573,10 +573,11 @@ void OpenUSB4::xdomainSendPacket(uint8_t pdf, const void *hostPkt, uint32_t len)
     usb4SwapDwords(buf, len);
     uint32_t crcBe = OSSwapHostToBigInt32(usb4Crc32c(buf, len));
     memcpy(buf + len, &crcBe, 4);
+    uint8_t sofVal = fUseZeroSof ? 0 : pdf;
     fTxRing[slot].phys = fTxBufPhys + static_cast<uint64_t>(slot) * CTRL_FRAME_SIZE;
     fTxRing[slot].time = 0;
-    fTxRing[slot].meta = nhiMakeDescMeta(len + 4, pdf, pdf,
-                                         NHI_DESC_FLAG_POSTED | NHI_DESC_FLAG_INTERRUPT);
+    fTxRing[slot].meta = nhiMakeDescMeta(len + 4, pdf, sofVal,
+                                         NHI_DESC_FLAG_POSTED);
     xdBarrier();
     fTxHead = (fTxHead + 1) % CTRL_TX_RING_SIZE;
     writeMMIO32(NHI_REG_TX_RING_BASE + 8, static_cast<uint32_t>(fTxHead) << 16);
@@ -603,6 +604,13 @@ void OpenUSB4::xdomainSendErrorResponse(uint64_t route, uint8_t seq, uint32_t er
     xdomainSendPacket(kUSB4PkgXDomainResp, pkt, sizeof(pkt));
     fXdErrRespSent++;
     setProperty("Stage7_ErrRespSent", (uint64_t)fXdErrRespSent, 32);
+}
+
+void OpenUSB4::xdomainSendUuidRequest(uint64_t route) {
+    uint8_t pkt[32];
+    bzero(pkt, sizeof(pkt));
+    xdpFillHeader(pkt, route, static_cast<uint8_t>((fCfgSeq++) & 3U), TBXDP_UUID_REQUEST, sizeof(pkt));
+    xdomainSendPacket(kUSB4PkgXDomainReq, pkt, sizeof(pkt));
 }
 
 void OpenUSB4::xdomainSendUuidResponse(uint64_t route, uint8_t seq) {
@@ -673,11 +681,14 @@ void OpenUSB4::xdomainSendPropsResponse(uint64_t route, uint8_t seq,
 // Runs on the workloop timer (Linux runs XDP request handling in a workqueue
 // via tb_xdp_schedule_request()), so live cfgRead is safe here.
 void OpenUSB4::xdomainSendLinkStatusResponse(uint64_t route, uint8_t seq) {
-    USB4PortSlot *port = nullptr;
-    for (uint8_t i = 0; i < fPortCount && i < MAX_USB4_PORTS; i++) {
-        if (fPorts[i].lane0Port && fPorts[i].lane0CapOff) {
-            port = &fPorts[i];
-            break;
+    USB4PortSlot *port = findSlotByLanePort(static_cast<uint8_t>(route & 0x3fULL));
+    if (!port || !port->lane0CapOff) {
+        port = nullptr;
+        for (uint8_t i = 0; i < fPortCount && i < MAX_USB4_PORTS; i++) {
+            if (fPorts[i].lane0Port && fPorts[i].lane0CapOff) {
+                port = &fPorts[i];
+                break;
+            }
         }
     }
     if (!port) {
@@ -685,7 +696,10 @@ void OpenUSB4::xdomainSendLinkStatusResponse(uint64_t route, uint8_t seq) {
         return;
     }
     uint32_t val[2] = {0, 0};
-    if (!cfgRead(0, kUSB4SpacePort, port->lane0Port, port->lane0CapOff, 2, val, 120)) {
+    setRx0InterruptMask(false);
+    bool readOk = cfgRead(0, kUSB4SpacePort, port->lane0Port, port->lane0CapOff, 2, val, 120);
+    setRx0InterruptMask(true);
+    if (!readOk) {
         // Linux: ret && break -> no response sent
         setProperty("Stage7_LinkStatusResp", "read_fail");
         return;
@@ -1045,7 +1059,7 @@ void OpenUSB4::xdomainHandlePacket(uint8_t pdf, const uint32_t *beWords, uint32_
     }
     if (memcmp(protoUuid, kXdpUuid, 16) == 0) {
         if (pdf != kUSB4PkgXDomainReq) {
-            // XDP RESPONSE received (we never send XDP requests; record for diagnosis)
+            // XDP RESPONSE received
             uint32_t er = len >= 36 ? xdGet32(host + 32) : 0;
             fXdLastRespType = static_cast<uint8_t>(type);
             fXdLastRespErr = er;
@@ -1056,6 +1070,23 @@ void OpenUSB4::xdomainHandlePacket(uint8_t pdf, const uint32_t *beWords, uint32_
                      type, er, seq, routeHi, (unsigned long long)route, len);
             setProperty("Stage7_LastXdResp", rd);
             LOG("XDomain: %s", rd);
+
+            // SW CM active XDomain discovery (Linux tb_xdp_uuid_request -> UUID_RESPONSE)
+            if (!fIcmMode && fNetEnabled && type == TBXDP_UUID_RESPONSE && len >= 56 && route != 0) {
+                const uint8_t *remoteUuid = host + 32;
+                if (memcmp(remoteUuid, fSwCmLocalUuid, 16) == 0) {
+                    setProperty("Stage7_XDomain", "loopback_ignored");
+                    LOG("XDomain: ignoring intra-domain loopback UUID on route=0x%llx",
+                        (unsigned long long)route);
+                    return;
+                }
+                USB4PortSlot *slot = findSlotByLanePort(static_cast<uint8_t>(route & 0x3fULL));
+                if (slot) {
+                    slot->xdomainActive = true;
+                }
+                xdomainOnConnect(fSwCmLocalUuid, remoteUuid, route);
+                fXdBondingPossible = false; // Keep initial SW CM bring-up deterministic on single/bonded link
+            }
             return;
         }
         char dst[48] = "";
@@ -1066,8 +1097,15 @@ void OpenUSB4::xdomainHandlePacket(uint8_t pdf, const uint32_t *beWords, uint32_
             xdUuidStr(host + 48, dst, sizeof(dst));
             offset = xdGet16(host + 64);
         }
-        if (!fXdUp && len >= 68) {
-            xdomainOnConnect(host + 48, host + 32, route);
+        if (!fXdUp && len >= 68 && fNetEnabled) {
+            USB4PortSlot *slot = findSlotByLanePort(static_cast<uint8_t>(route & 0x3fULL));
+            if (!fIcmMode && slot) {
+                slot->xdomainActive = true;
+            }
+            xdomainOnConnect(fIcmMode ? (host + 48) : fSwCmLocalUuid, host + 32, route);
+            if (!fIcmMode) {
+                fXdBondingPossible = false;
+            }
         }
         fXdLastReqType = type;
         fXdLastReqOffset = offset;
@@ -1083,6 +1121,11 @@ void OpenUSB4::xdomainHandlePacket(uint8_t pdf, const uint32_t *beWords, uint32_
         case TBXDP_UUID_REQUEST:
         case TBXDP_UUID_REQUEST_OLD:
             xdomainSendUuidResponse(route, seq);
+            // In SW CM mode, if a peer host initiated UUID_REQUEST before our
+            // probe completed, immediately request its UUID to bring up XDomain.
+            if (!fIcmMode && fNetEnabled && !fXdUp && route != 0) {
+                xdomainSendUuidRequest(route);
+            }
             break;
         case TBXDP_PROPERTIES_REQUEST:
             xdomainSendPropsResponse(route, seq, host, len);
@@ -1159,24 +1202,130 @@ bool OpenUSB4::icmApproveXDomain(uint16_t transmitPath, uint16_t transmitRing,
     return true;
 }
 
+// --- SW CM XDomain DMA Hop Tunneling (Linux drivers/thunderbolt/tunnel.c) ---
+// Programs the Host Router's 2 bidirectional DMA Hops directly (no ICM firmware):
+//   RX Hop: Lane 0 (inHop=receivePath) -> NHI (nextHop=receiveRing), ingFc=1 egrFc=0
+//   TX Hop: NHI (inHop=transmitRing)   -> Lane 0 (nextHop=transmitPath), egrFc=1
+bool OpenUSB4::swCmApproveXDomain(uint16_t transmitPath, uint16_t transmitRing,
+                                  uint16_t receivePath, uint16_t receiveRing) {
+    uint8_t lanePort = static_cast<uint8_t>(fXdRoute & 0x3fULL);
+    uint8_t nhiPort = fHostUpPort;
+    if (!fXdUp || lanePort == 0 || nhiPort == 0 || transmitRing == 0 || receiveRing == 0) {
+        setProperty("Stage7_ApproveXDomain", "swcm_invalid_args");
+        return false;
+    }
+
+    setRx0InterruptMask(false);
+
+    USB4PortSlot *slot = findSlotByLanePort(lanePort);
+    if (slot) {
+        usb4PortSetXDomain(slot, true);
+    }
+
+    // Clamp DMA RX lane credits to usable buffers (Linux tb_dma_init_rx_path)
+    uint32_t rxCred = USB4_DMA_CREDITS;
+    uint32_t cs4 = 0;
+    if (cfgRead(0, kUSB4SpacePort, lanePort, USB4_ADP_CS_4, 1, &cs4, 150)) {
+        uint32_t total = (cs4 & USB4_ADP_CS_4_TOTAL_MASK) >> USB4_ADP_CS_4_TOTAL_SHIFT;
+        uint32_t nfc   = cs4 & USB4_ADP_CS_4_NFC_MASK;
+        if (total > nfc) {
+            uint32_t usable = total - nfc;
+            if (rxCred > usable) {
+                rxCred = usable;
+            }
+        }
+    }
+    if (rxCred < USB4_MIN_DMA_CREDITS) rxCred = USB4_MIN_DMA_CREDITS;
+    if (rxCred > 64U) rxCred = 64U;
+
+    // 1. DMA RX Hop: Peer Lane 0 (null port) -> Host NHI Ring 1
+    //    Linux tb_dma_init_rx_path() + path.c:548-570 (single hop):
+    //    ingress_fc=1, egress_fc=0, isLaneIngress=true
+    bool rxOk = programDmaHop(0, lanePort, receivePath,
+                              receiveRing, nhiPort, true,
+                              true, static_cast<uint8_t>(rxCred),
+                              true, false);
+    // 2. DMA TX Hop: Host NHI Ring 1 (protocol adapter) -> Peer Lane 0
+    //    Linux tb_dma_init_tx_path() + path.c:548-570 (single hop):
+    //    isLaneIngress=false (preserve NHI adapter credits/IFC/ISE), egress_fc=1
+    bool txOk = false;
+    if (rxOk) {
+        txOk = programDmaHop(0, nhiPort, transmitRing,
+                             transmitPath, lanePort, true,
+                             false, 0,
+                             false, true);
+        if (!txOk) {
+            (void)deactivateHop(0, lanePort, receivePath);
+        }
+    }
+
+    setRx0InterruptMask(true);
+
+    if (!rxOk || !txOk) {
+        char err[64];
+        snprintf(err, sizeof(err), "swcm_fail rx=%u tx=%u", rxOk ? 1 : 0, txOk ? 1 : 0);
+        setProperty("Stage7_ApproveXDomain", err);
+        LOG("SW CM: XDomain DMA hop setup failed (%s)", err);
+        return false;
+    }
+
+    char val[96];
+    snprintf(val, sizeof(val), "swcm_ok lane=P%u nhi=P%u tp=%u tr=%u rp=%u rr=%u cred=%u",
+             lanePort, nhiPort, transmitPath, transmitRing, receivePath, receiveRing, rxCred);
+    setProperty("Stage7_ApproveXDomain", val);
+    LOG("SW CM: XDomain DMA tunnel active (%s)", val);
+    return true;
+}
+
+bool OpenUSB4::swCmDisconnectXDomain() {
+    uint8_t lanePort = static_cast<uint8_t>(fXdRoute & 0x3fULL);
+    uint8_t nhiPort = fHostUpPort;
+    if (!fRingsStarted || lanePort == 0 || nhiPort == 0) {
+        fTbipPathTeardownFailed = false;
+        setProperty("Stage7_PathTeardown", "swcm_skipped");
+        return true;
+    }
+
+    bool unmask = !fSleeping;
+    if (unmask) {
+        setRx0InterruptMask(false);
+    }
+
+    bool txOk = deactivateHop(0, nhiPort, NET_TX_RING_HOP);
+    bool rxOk = true;
+    if (fTbipRemoteTxPath != 0) {
+        rxOk = deactivateHop(0, lanePort, static_cast<uint16_t>(fTbipRemoteTxPath));
+    }
+
+    if (unmask) {
+        setRx0InterruptMask(true);
+    }
+
+    bool allOk = txOk && rxOk;
+    fTbipPathTeardownFailed = !allOk;
+    setProperty("Stage7_DisconnectXDomain", allOk ? "swcm_ok" : "swcm_fail");
+    setProperty("Stage7_PathTeardown", allOk ? "ok" : "failed");
+    LOG("SW CM: XDomain DMA tunnel torn down (lane=P%u tx=%u rx=%u)",
+        lanePort, txOk ? 1 : 0, rxOk ? 1 : 0);
+    return allOk;
+}
+
 // --- ThunderboltIP data path rings ---
 bool OpenUSB4::tbipEnablePaths() {
-    // Linux tbnet_connected_work():
-    //   tb_xdomain_enable_paths(xd, local_transmit_path, rx_ring.ring->hop,
-    //                           remote_transmit_path, tx_ring.ring->hop)
-    // -> icm_tr_approve_xdomain_paths(transmit_path=8, transmit_ring=1,
-    //                                 receive_path=8, receive_ring=1)
     if (!fTbipRemoteTxPath) {
         return false;
     }
     setProperty("Stage7_Paths", "requested");
-    // Linux master main.c tbnet_connected_work():
-    //   tb_xdomain_enable_paths(xd, local_transmit_path, tx_ring->hop,
-    //                           remote_transmit_path, rx_ring->hop)
-    return icmApproveXDomain(static_cast<uint16_t>(fTbipLocalTxPath),
-                             NET_TX_RING_HOP,
-                             static_cast<uint16_t>(fTbipRemoteTxPath),
-                             NET_RX_RING_HOP);
+    if (fIcmMode) {
+        return icmApproveXDomain(static_cast<uint16_t>(fTbipLocalTxPath),
+                                 NET_TX_RING_HOP,
+                                 static_cast<uint16_t>(fTbipRemoteTxPath),
+                                 NET_RX_RING_HOP);
+    }
+    return swCmApproveXDomain(static_cast<uint16_t>(fTbipLocalTxPath),
+                              NET_TX_RING_HOP,
+                              static_cast<uint16_t>(fTbipRemoteTxPath),
+                              NET_RX_RING_HOP);
 }
 
 bool OpenUSB4::tbipStartRings() {
@@ -1544,7 +1693,11 @@ void OpenUSB4::tbipMaybeConnect() {
     if (fTbipPathTeardownFailed) {
         setProperty("Stage7_PathRebuild", "retry_disconnect");
         LOG("TBIP: retrying stale XDomain path disconnect before approve");
-        (void)icmDisconnectXDomain();
+        if (fIcmMode) {
+            (void)icmDisconnectXDomain();
+        } else {
+            (void)swCmDisconnectXDomain();
+        }
     }
     if (!tbipEnablePaths()) {
         tbipStopRings();
@@ -1585,7 +1738,11 @@ void OpenUSB4::tbipTearDown(bool sendLogout) {
     }
     if (connected) {
         if (fTbipPathsActive) {
-            (void)icmDisconnectXDomain(); // tb_xdomain_disable_paths() FIRST
+            if (fIcmMode) {
+                (void)icmDisconnectXDomain(); // tb_xdomain_disable_paths() FIRST
+            } else {
+                (void)swCmDisconnectXDomain();
+            }
         }
         tbipStopRings();
         fTbipRemoteTxPath = 0; // tb_xdomain_release_in_hopid()
