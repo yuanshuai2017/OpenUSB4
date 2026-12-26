@@ -27,8 +27,14 @@ Developed on **H3C MegaBook 14** (`Intel Core Ultra 5 228V`, macOS 26.7.3 Tahoe,
   - Full S0ix deep-idle compliance: registers `enablePCIPowerManagement(kPCIPMCSPowerStateD3)`, tears down tunnels, stops Control Ring 0, drops `ForcePower`, transitions NHI to `D3hot` (`PMCSR = 0x000b`), and evaluates `TDM0._PS3` before sleep; restores `D0` + `TDM0._PS0` + `TRP` `DevCtl2.LTR_EN` on wake, and resets stale `TRP` LTR (`DevCtl2.LTR_EN` pulse + lossless `D3hot -> D0` bounce) on hot-unplug (verified **`99.7%`–`99.9%` `SLP_S0` residency** on cold sleep and **`97.5%+` / `99.5%` halt-window** after dual-port hot-unplug on Lunar Lake with `S0ixStandby`)
 - **Native macOS System Information (`SPThunderboltDataType`)**:
   - Publishes native `IOThunderboltController` / `IOThunderboltSwitchUSB4` / `IOThunderboltPort` topology without triggering `IOThunderboltFamily` conflicts
-- **Emergency Kill Switch**:
-  - Add `-openusb4_off` (or legacy `-lnlusb4_off`) to `boot-args` to disable loading in an emergency
+- **Emergency Kill Switches**:
+  - Add `-openusb4_off` (or legacy `-lnlusb4_off`) to `boot-args` to disable loading completely
+  - Add `-openusb4_nonet` to disable only the ThunderboltIP / Thunderbolt Bridge network controller while keeping USB4 PCIe tunneling enabled
+  - Add `-openusb4_noe2e` to disable ThunderboltIP RX hardware E2E flow control (`TBNET_E2E`, enabled by default matching Linux `thunderbolt-net`)
+- **Native Thunderbolt Bridge (`ThunderboltIP` / `bridge0`)**:
+  - Registers each NHI controller as a built-in `AppleThunderboltIPPort` (`Thunderbolt 1` / `Thunderbolt 2`), so macOS `configd` automatically creates and manages the native **Thunderbolt Bridge (`bridge0`)** with 64 KB IPv4 TSO (`if_tso_v4_mtu = 65500`) and RX/TX checksum offload
+  - Enables standard **NHI E2E hardware flow control (`TBNET_E2E`)** and clean `ifconfig down/up` teardown/reconnect matching Linux `thunderbolt-net` and Apple `AppleThunderboltIP`
+  - Supports **both** Firmware ICM mode (11th Gen Tiger Lake, contributed by [@qqaoshi888](https://github.com/qqaoshi888) and dual-host verified over native `bridge0` against an M4 Mac mini at **`18.3 Gbps`** bidirectional `iperf3` with zero RX errors, ~`5.5 ms` / 0% loss cold-boot idle ping, ~`0.4 ms` active-load ping, ~`0.5 ms` post-hotplug ping, and sleep/wake) **and** Software Connection Manager (SW CM) XDomain discovery + bidirectional DMA Hop tunneling across Intel 11th Gen – Core Ultra Series 2/3 (Lunar Lake single-host verified with `98.2%` `SLP_S0` S0ix residency and zero PCIe/wake regressions; SW CM dual-host testing welcomed)
 
 ## Supported Platforms
 
@@ -39,7 +45,7 @@ Developed on **H3C MegaBook 14** (`Intel Core Ultra 5 228V`, macOS 26.7.3 Tahoe,
 | **Alder Lake** (12th Gen) | `463e`, `466d` | `466e`, `463f`, `462f`, `461f` | Verified (`463e`, i7-12700H, macOS 26.7.3) |
 | **Meteor Lake-M** | `7eb2` | `7eb4`, `7eb5` | Built-in (awaiting community test) |
 | **Raptor Lake** (13th/14th Gen) | `a73e`, `a76d` | `a76e`, `a73f`, `a72f`, `a71f` | Built-in (awaiting community test) |
-| **Tiger Lake** (11th Gen UP3/UP4/H) | `9a1b`, `9a1d`, `9a1f`, `9a21` | `9a23`–`9a29` / `9a2b`–`9a31` | Built-in (awaiting community test) |
+| **Tiger Lake** (11th Gen UP3/UP4/H) | `9a1b`, `9a1d`, `9a1f`, `9a21` | `9a23`–`9a29` / `9a2b`–`9a31` | Verified (`9a1b`/`9a1d`, macOS 15.8.2, ICM + native `bridge0` `18.3 Gbps` TSO, PR #4) |
 | **Panther Lake-M/P** (Core Ultra Series 3) | `e333`, `e334`, `e433`, `e434` | `e34e`/`e34f`/`e360`/`e337`, `e44e`/`e44f`/`e460`/`e437` | Built-in (awaiting community test) |
 
 ## Build
@@ -69,15 +75,18 @@ The built kext is placed at `build/OpenUSB4.kext`.
 | File | Role |
 | --- | --- |
 | `USB4Regs.hpp` | Unified Intel NHI/TRP platform table (`kUSB4PlatformTable`), NHI MMIO/PCI registers, USB4 Router/Port/Lane/PCIe config space definitions, CRC-32C & Hop builders |
-| `OpenUSB4.hpp` / `OpenUSB4.cpp` | Core `IOService` driver: ACPI `_PS0`/`_OSC`, Control Ring 0, Host/Downstream Router CM, Lane Bonding, PCIe Tunneling, Hot-Plug, DPR Recovery, S0ix PM |
+| `OpenUSB4.hpp` / `OpenUSB4.cpp` | Core `IOService` driver: ACPI `_PS0`/`_OSC`, SW CM & Tiger Lake ICM bring-up, Control Ring 0, Host/Downstream Router CM, Lane Bonding, PCIe & DMA Hop Tunneling, Hot-Plug, DPR Recovery, S0ix PM |
+| `XDomain.cpp` | XDomain discovery (`UUID_REQUEST`/`UUID_RESPONSE`, property exchange), ThunderboltIP login/logout & framing, Ring 1 DMA TX/RX data plane, and SW CM / ICM dual-mode path setup |
+| `TBNetwork.hpp` / `TBNetwork.cpp` | `AppleThunderboltIPPort` shim + `TBNetController` (`IOEthernetController` with `IOBuiltin`/`IOLocation` and IPv4 TSO) for native macOS Thunderbolt Bridge (`bridge0`) |
 | `TBReportNodes.hpp` / `TBReportNodes.cpp` | Lightweight `IOThunderbolt*` reporting classes for macOS `SPThunderboltReporter` |
 | `OpenUSB4_info.c` / `Info.plist` | Kext module entry metadata (`io.github.yuanshuai2017.OpenUSB4`) and PCI match dictionary |
 | `STATUS.md` | Detailed hardware bring-up log and EFI sync notes |
 
 ## Current Scope & Limitations
 
-- Verified protocols: USB4 link management, 40 Gbps dual-lane bonding, single-depth (`Depth = 1`) PCIe tunneling, hot-plug/swap, cold-boot/reboot without replugging, S0ix wake, and native System Information reporting.
-- Not yet implemented: USB4 internal DisplayPort tunneling (Type-C DP Alt Mode works independently), USB4 XDomain (Thunderbolt Networking), and multi-hop daisy chains (`Depth >= 2`).
+- Verified protocols: USB4 link management, 40 Gbps dual-lane bonding, single-depth (`Depth = 1`) PCIe tunneling, hot-plug/swap, cold-boot/reboot without replugging, S0ix wake, native System Information reporting, and Tiger Lake ICM native Thunderbolt Bridge (`bridge0`) networking (`18.3 Gbps` with 64 KB TSO & `TBNET_E2E` hardware flow control).
+- Experimental / awaiting dual-host community verification: SW CM XDomain + bidirectional DMA Hop ThunderboltIP networking on 12th Gen – Panther Lake hosts.
+- Not yet implemented: USB4 internal DisplayPort tunneling (Type-C DP Alt Mode works independently) and multi-hop daisy chains (`Depth >= 2`).
 - Known upstream compatibility note: Users running third-party NVIDIA drivers (e.g. NullMoth `NVRM`/`NVAccel`) on systems sharing the same PCI root bridge (`PC00`) may encounter a GPU hang when `IOPCIFamily` reconfigures sibling bridges during Thunderbolt hot-plug or wake; tracked upstream at [nullmoth/nvidia-macos-driver#769](https://github.com/nullmoth/nvidia-macos-driver/issues/769).
 
 ## Adding New Platforms (Intel / AMD)
@@ -97,11 +106,12 @@ Only **two places** need an entry:
 ### 3. Compatibility Checklist
 
 - **Check `IOThunderboltFamily` is not loaded** (`kextstat | grep IOThunderbolt`): `TBReportNodes.cpp` defines `IOThunderboltController` / `IOThunderboltSwitchUSB4` / `IOThunderboltPort` so macOS `SPThunderboltReporter` works natively. If Apple's `IOThunderboltFamily.kext` is already loaded on your machine (common on 10th Gen Ice Lake or desktop discrete TB cards), disable or rename `TBReportNodes` to avoid kernel class-name collisions.
-- **SW CM only**: Legacy discrete controllers locked in Firmware Connection Manager (ICM) mode (e.g. Alpine Ridge / Titan Ridge) are not supported.
+- **SW CM + Tiger Lake ICM**: Integrated USB4 / TB4 SW CM controllers (11th Gen – Core Ultra Series 2/3) and Tiger Lake Firmware ICM controllers are supported. Legacy discrete Thunderbolt 3 controllers locked in older ICM firmware (e.g. Alpine Ridge / Titan Ridge) are not supported.
 - **Safety tip**: Keep `-openusb4_off` handy in OpenCore `boot-args` when testing on new hardware, and always inject via OpenCore EFI rather than `kmutil load`.
 
 ## Contributors & Acknowledgements
 
+- [@qqaoshi888](https://github.com/qqaoshi888) — Tiger Lake (11th Gen) Firmware ICM support, Linux-to-macOS ThunderboltIP XDomain/DMA networking port, and live dual-host remote debugging (`18.3 Gbps` native `bridge0` TSO + `TBNET_E2E` verified, PR #4).
 - [@daliansky](https://github.com/daliansky) — Arrow Lake-S (Z890) real-hardware verification, `-fno-use-cxa-atexit` OpenCore prelink fix for macOS 15, TX IRQ cleanup, and downstream HotPlug `NOTIFY_ACK` storm fix (PR #2).
 - [@bmwisbmw](https://github.com/bmwisbmw) — 12th Gen Alder Lake (`8086:463e`) real-hardware verification and NullMoth compatibility investigation (Issue #1).
 

@@ -32,8 +32,14 @@ all: $(BIN)
 build:
 	mkdir -p build
 
-build/OpenUSB4.o: OpenUSB4.cpp OpenUSB4.hpp USB4Regs.hpp TBReportNodes.hpp | build
+build/OpenUSB4.o: OpenUSB4.cpp OpenUSB4.hpp USB4Regs.hpp TBReportNodes.hpp TBNetwork.hpp | build
 	clang++ $(CXXFLAGS) -c OpenUSB4.cpp -o $@
+
+build/XDomain.o: XDomain.cpp OpenUSB4.hpp USB4Regs.hpp TBNetwork.hpp | build
+	clang++ $(CXXFLAGS) -c XDomain.cpp -o $@
+
+build/TBNetwork.o: TBNetwork.cpp TBNetwork.hpp OpenUSB4.hpp | build
+	clang++ $(CXXFLAGS) -c TBNetwork.cpp -o $@
 
 build/TBReportNodes.o: TBReportNodes.cpp TBReportNodes.hpp USB4Regs.hpp | build
 	clang++ $(CXXFLAGS) -c TBReportNodes.cpp -o $@
@@ -41,10 +47,10 @@ build/TBReportNodes.o: TBReportNodes.cpp TBReportNodes.hpp USB4Regs.hpp | build
 build/OpenUSB4_info.o: OpenUSB4_info.c | build
 	clang $(CFLAGS) -c OpenUSB4_info.c -o $@
 
-$(BIN): build/OpenUSB4.o build/TBReportNodes.o build/OpenUSB4_info.o Info.plist
+$(BIN): build/OpenUSB4.o build/XDomain.o build/TBNetwork.o build/TBReportNodes.o build/OpenUSB4_info.o Info.plist
 	mkdir -p $(KEXT)/Contents/MacOS
 	cp Info.plist $(KEXT)/Contents/Info.plist
-	clang++ $(LDFLAGS) build/OpenUSB4.o build/TBReportNodes.o build/OpenUSB4_info.o -o $(BIN)
+	clang++ $(LDFLAGS) build/OpenUSB4.o build/XDomain.o build/TBNetwork.o build/TBReportNodes.o build/OpenUSB4_info.o -o $(BIN)
 	@echo "Built $(KEXT) successfully."
 
 check: $(BIN)
