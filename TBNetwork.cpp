@@ -4,8 +4,10 @@
 #include <IOKit/network/IOOutputQueue.h>
 #include <kern/clock.h>
 
-#define super IOEthernetController
-OSDefineMetaClassAndStructors(TBNetController, IOEthernetController)
+OSDefineMetaClassAndAbstractStructors(AppleThunderboltIPPort, IOEthernetController)
+
+#define super AppleThunderboltIPPort
+OSDefineMetaClassAndStructors(TBNetController, AppleThunderboltIPPort)
 
 bool TBNetController::init(OSDictionary *dictionary) {
     if (!super::init(dictionary)) {
@@ -15,6 +17,7 @@ bool TBNetController::init(OSDictionary *dictionary) {
     fInterface = nullptr;
     fActiveMedium = nullptr;
     bzero(&fMac, sizeof(fMac));
+    bzero(fLocation, sizeof(fLocation));
     fLinkUp = false;
     fStarted = false;
     fEnabled = false;
@@ -58,24 +61,26 @@ bool TBNetController::start(IOService *provider) {
         return false;
     }
     setProperty("TBIP Owner", "OpenUSB4");
-    // Present only as a built-in system Ethernet interface.
+    // Present as a native built-in ThunderboltIP network port.
     //
-    // configd's Thunderbolt classification uses
-    // IOObjectConformsTo(controller, "AppleThunderboltIPPort"), which checks
-    // the kernel OSMetaClass hierarchy and ignores IORegistry properties.
-    // Forging IOModel/IOVendor/IORevision/IOLocation therefore cannot make
-    // configd auto-create bridge0, and is avoided.
+    // macOS configd (SCNetworkInterface.c / SCNetworkSet.c) classifies an
+    // Ethernet controller as kSortThunderbolt when:
+    //   1. IOObjectConformsTo(controller, "AppleThunderboltIPPort") is true
+    //      (satisfied by inheriting AppleThunderboltIPPort), and
+    //   2. IOEthernetInterface has IOBuiltin = true (set via provider's
+    //      "built-in" property + configureInterface()),
+    // and automatically creates and populates the native "Thunderbolt Bridge"
+    // (bridge0) with members named "Thunderbolt 1" / "Thunderbolt 2" via
+    // IOLocation.
     //
     // Never hand-build IOMediumDictionary / IOSelectedMedium / IOActiveMedium
     // properties: IONetworkController owns them and every dictionary value must
-    // be an IONetworkMedium object. A plain OSDictionary makes
-    // IONetworkInterface::syncSIOCGIFMEDIA() -> OSDictionary::free() jump
-    // through a NULL function pointer (RIP=0) on SIOCGIFMEDIA.
-    // Conversely, leaving the medium dictionary unpublished leaves
-    // IOActiveMedium="" and ifconfig "media: <unknown type>", which makes the
-    // bridge report "media inactive" and never starts DHCP even when
-    // IOLinkStatus == 3. Publish the media through the official API below.
-    setProperty("IOBuiltin", kOSBooleanTrue);
+    // be an IONetworkMedium object. Publish the media through the official
+    // publishMediumDictionary() API below.
+    setProperty(kIOBuiltin, kOSBooleanTrue);
+    if (fLocation[0] != '\0') {
+        setProperty(kIOLocation, fLocation);
+    }
     if (!super::start(provider)) {
         setProperty("TBIP Start", "super_failed");
         IOLog("TBNetController: super::start failed\n");
@@ -124,6 +129,19 @@ void TBNetController::stop(IOService *provider) {
     super::stop(provider);
 }
 
+bool TBNetController::configureInterface(IONetworkInterface *interface) {
+    if (!super::configureInterface(interface)) {
+        return false;
+    }
+    if (interface) {
+        interface->setProperty(kIOBuiltin, kOSBooleanTrue);
+        if (fLocation[0] != '\0') {
+            interface->setProperty(kIOLocation, fLocation);
+        }
+    }
+    return true;
+}
+
 IOReturn TBNetController::enable(IONetworkInterface *interface) {
     (void)interface;
     // IONetworkInterface::enable() is the authoritative "network stack ready"
@@ -170,6 +188,14 @@ void TBNetController::setMacAddress(const uint8_t mac[6]) {
     for (int i = 0; i < 6; i++) {
         fMac.bytes[i] = mac[i];
     }
+}
+
+void TBNetController::setLocation(const char *loc) {
+    if (!loc || loc[0] == '\0') {
+        fLocation[0] = '\0';
+        return;
+    }
+    snprintf(fLocation, sizeof(fLocation), "%s", loc);
 }
 
 bool TBNetController::publishMedia() {

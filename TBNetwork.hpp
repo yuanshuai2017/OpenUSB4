@@ -9,9 +9,18 @@
 
 class OpenUSB4;
 
+// Lightweight abstract shim matching macOS configd's
+// IOObjectConformsTo(controller, "AppleThunderboltIPPort") check so the
+// virtual ThunderboltIP interface is classified as a native Thunderbolt port
+// ("Thunderbolt 1" / "雷雳 1") and automatically grouped into the native
+// macOS Thunderbolt Bridge (bridge0).
+class AppleThunderboltIPPort : public IOEthernetController {
+    OSDeclareAbstractStructors(AppleThunderboltIPPort)
+};
+
 // Minimal virtual Ethernet controller presenting the ThunderboltIP (Apple
-// Thunderbolt networking) link as a standard macOS Ethernet interface.
-class TBNetController : public IOEthernetController {
+// Thunderbolt networking) link as a native macOS Thunderbolt network port.
+class TBNetController : public AppleThunderboltIPPort {
     OSDeclareDefaultStructors(TBNetController)
 
 public:
@@ -19,6 +28,7 @@ public:
     void free() override;
     bool start(IOService *provider) override;
     void stop(IOService *provider) override;
+    bool configureInterface(IONetworkInterface *interface) override;
 
     IOReturn enable(IONetworkInterface *interface) override;
     IOReturn disable(IONetworkInterface *interface) override;
@@ -33,6 +43,7 @@ public:
     UInt32 getFeatures() const override;
 
     void setMacAddress(const uint8_t mac[6]);
+    void setLocation(const char *loc);
     void deliverRx(const uint8_t *data, uint32_t len);
     void publishStats();
     void setLinkUp(bool up);
@@ -55,6 +66,7 @@ private:
     IONetworkInterface *fInterface;
     const IONetworkMedium *fActiveMedium;
     IOEthernetAddress fMac;
+    char fLocation[16];
     bool fLinkUp;
     bool fStarted;
     bool fEnabled;

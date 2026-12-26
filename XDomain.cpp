@@ -262,6 +262,33 @@ bool OpenUSB4::createNetController() {
     if (fNetController) {
         return true;
     }
+    uint32_t locNum = 1U;
+    if (fPCIDevice) {
+        uint8_t dev = fPCIDevice->getDeviceNumber();
+        uint8_t fn  = fPCIDevice->getFunctionNumber();
+        if (dev == 0x0dU && fn >= 2U) {
+            // Intel integrated NHI controllers: TDM0 (00:0d.2) -> "1", TDM1 (00:0d.3) -> "2"
+            locNum = static_cast<uint32_t>(fn - 1U);
+        } else {
+            locNum = static_cast<uint32_t>(fn) + 1U;
+        }
+    }
+    char locStr[16];
+    snprintf(locStr, sizeof(locStr), "%u", locNum);
+
+    // IONetworkInterface::init() reads "built-in" and "location" (OSData) from
+    // controller->getProvider() (this OpenUSB4 instance) when setting IOBuiltin
+    // and IOLocation on the child IOEthernetInterface.
+    const uint8_t builtInVal = 0x01U;
+    if (OSData *bi = OSData::withBytes(&builtInVal, sizeof(builtInVal))) {
+        setProperty("built-in", bi);
+        bi->release();
+    }
+    if (OSData *ld = OSData::withBytes(locStr, static_cast<unsigned int>(strlen(locStr) + 1))) {
+        setProperty("location", ld);
+        ld->release();
+    }
+
     TBNetController *c = OSTypeAlloc(TBNetController);
     if (!c || !c->init()) {
         OSSafeReleaseNULL(c);
@@ -269,6 +296,7 @@ bool OpenUSB4::createNetController() {
         return false;
     }
     c->setMacAddress(fXdLocalMac);
+    c->setLocation(locStr);
     if (!c->attach(this)) {
         OSSafeReleaseNULL(c);
         setProperty("Stage7_NetController", "attach_failed");
@@ -278,7 +306,7 @@ bool OpenUSB4::createNetController() {
     fNetController = c;
     bool started = c->start(this);
     setProperty("Stage7_NetController", started ? "started" : "start_failed");
-    LOG("XDomain: TBNetController create start=%d", started ? 1 : 0);
+    LOG("XDomain: TBNetController create start=%d loc=%s", started ? 1 : 0, locStr);
     return started;
 }
 
