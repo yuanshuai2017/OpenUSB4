@@ -3,6 +3,11 @@
 #include <IOKit/IOLib.h>
 #include <IOKit/network/IOOutputQueue.h>
 #include <kern/clock.h>
+#include <net/if.h>
+#include <net/kpi_interface.h>
+#include <net/net_kev.h>
+#include <sys/kern_event.h>
+#include <sys/socket.h>
 
 OSDefineMetaClassAndAbstractStructors(AppleThunderboltIPPort, IOEthernetController)
 
@@ -21,6 +26,7 @@ bool TBNetController::init(OSDictionary *dictionary) {
     fLinkUp = false;
     fStarted = false;
     fEnabled = false;
+    fTsoBridgeSynced = false;
     fFirstLinkKickDone = false;
     fFirstLinkKickStage = 0;
     fFirstLinkKickTicks = 0;
@@ -143,7 +149,6 @@ bool TBNetController::configureInterface(IONetworkInterface *interface) {
 }
 
 IOReturn TBNetController::enable(IONetworkInterface *interface) {
-    (void)interface;
     // IONetworkInterface::enable() is the authoritative "network stack ready"
     // signal: it runs after the interface is registered and the kernel's
     // mbuf/cluster caches are initialized. Do not allocate RX mbufs before
@@ -152,6 +157,11 @@ IOReturn TBNetController::enable(IONetworkInterface *interface) {
     clock_get_uptime(&fEnabledUptime);
     setProperty("Stage7_NetEnabled", "yes");
     setProperty("Stage7_NetEnabledUptime", fEnabledUptime, 64);
+    // Set if_tso_v4_mtu = 65500 immediately (before bridge_ioctl_add() runs);
+    // avoid re-entrant ifnet_event() from inside the SIOCSIFFLAGS ioctl path.
+    // setLinkUp(true) / kickFirstLinkDownUp() also trigger a bridge TSO refresh
+    // on the workloop in case bridge0 attached before enable().
+    applyTsoMtuAndNotify(interface ? interface : fInterface, false);
     // Replay the controller's current link state now that the interface is
     // actually open/enabled. This mirrors Linux netif_carrier_off/on after
     // dev_open: if cold-boot login completed before enable(), BSD/DLIL must
@@ -198,6 +208,74 @@ void TBNetController::setLocation(const char *loc) {
     snprintf(fLocation, sizeof(fLocation), "%s", loc);
 }
 
+static void tbNetEmitIfCapChanged(ifnet_t ifp) {
+    if (!ifp) {
+        return;
+    }
+    struct {
+        u_int32_t ifnet_family;
+        u_int32_t unit;
+        char if_name[IFNAMSIZ];
+    } evData;
+    bzero(&evData, sizeof(evData));
+    evData.ifnet_family = ifnet_family(ifp);
+    evData.unit = ifnet_unit(ifp);
+    const char *name = ifnet_name(ifp);
+    if (name) {
+        strlcpy(evData.if_name, name, sizeof(evData.if_name));
+    }
+    alignas(struct kern_event_msg) char msgBuf[KEV_MSG_HEADER_SIZE + sizeof(evData)];
+    bzero(msgBuf, sizeof(msgBuf));
+    struct kern_event_msg *hdr = reinterpret_cast<struct kern_event_msg *>(msgBuf);
+    hdr->total_size   = static_cast<u_int32_t>(sizeof(msgBuf));
+    hdr->vendor_code  = KEV_VENDOR_APPLE;
+    hdr->kev_class    = KEV_NETWORK_CLASS;
+    hdr->kev_subclass = KEV_DL_SUBCLASS;
+    hdr->event_code   = KEV_DL_IFCAP_CHANGED;
+    memcpy(msgBuf + KEV_MSG_HEADER_SIZE, &evData, sizeof(evData));
+    (void)ifnet_event(ifp, hdr);
+}
+
+// XNU if_bridge.c:bridge_set_tso() computes bridge0's if_tso_v4_mtu as the
+// minimum of all members' if_tso_v4_mtu, and clamps 0 -> if_mtu (1500) —
+// completely disabling TSO over bridge0 if a member never called
+// ifnet_set_tso_mtu() (IONetworkInterface leaves if_tso_v4_mtu == 0!).
+// Furthermore, bridge_set_tso() only updates bridge0's if_tso_v4_mtu when
+// (offload != bridge->if_hwassist), so toggling IFNET_TSO_IPV4 off and back
+// on with KEV_DL_IFCAP_CHANGED guarantees bridge0 re-reads 65500 regardless
+// of whether bridge_ioctl_add() ran before or after enable().
+void TBNetController::applyTsoMtuAndNotify(IONetworkInterface *interface,
+                                           bool forceBridgeRefresh) {
+    if (!interface) {
+        return;
+    }
+    ifnet_t ifp = interface->getIfnet();
+    if (!ifp) {
+        return;
+    }
+    const u_int32_t kTbipTsoV4Mtu = 65500U;
+    u_int32_t beforeMtu = 0;
+    (void)ifnet_get_tso_mtu(ifp, AF_INET, &beforeMtu);
+    errno_t setErr = ifnet_set_tso_mtu(ifp, AF_INET, kTbipTsoV4Mtu);
+    if (forceBridgeRefresh) {
+        ifnet_offload_t origOffload = ifnet_offload(ifp);
+        if (origOffload & IFNET_TSO_IPV4) {
+            (void)ifnet_set_offload(ifp, origOffload & ~static_cast<ifnet_offload_t>(IFNET_TSO_IPV4));
+            tbNetEmitIfCapChanged(ifp);
+            (void)ifnet_set_offload(ifp, origOffload);
+            setErr = ifnet_set_tso_mtu(ifp, AF_INET, kTbipTsoV4Mtu);
+            tbNetEmitIfCapChanged(ifp);
+        }
+    }
+    u_int32_t afterMtu = 0;
+    (void)ifnet_get_tso_mtu(ifp, AF_INET, &afterMtu);
+    char diag[64];
+    snprintf(diag, sizeof(diag), "before=%u after=%u err=%d",
+             static_cast<unsigned>(beforeMtu), static_cast<unsigned>(afterMtu),
+             static_cast<int>(setErr));
+    setProperty("Stage7_TsoMtu", diag);
+}
+
 bool TBNetController::publishMedia() {
     // ThunderboltIP links up at 80 Gbps (Gen4 x4). Use the standard Ethernet
     // autoselect + full-duplex medium so ifconfig/ifmedia reports a valid
@@ -237,6 +315,10 @@ void TBNetController::setLinkUp(bool up) {
         // opened the interface; otherwise BSD/DLIL misses the open-state
         // carrier off->on transition. enable() replays the link state.
         if (fEnabled) {
+            if (!fTsoBridgeSynced) {
+                fTsoBridgeSynced = true;
+                applyTsoMtuAndNotify(fInterface, true);
+            }
             setLinkStatus(kIONetworkLinkValid | kIONetworkLinkActive,
                           fActiveMedium, 80000000000ULL);
         } else {
@@ -279,10 +361,13 @@ void TBNetController::kickFirstLinkDownUp() {
         !fActiveMedium || !fLinkUp) {
         return;
     }
-    // Driven by xdomainTimerFired() every 300ms. Wait 2 ticks (~600ms) after
-    // the first link-up so bridge/IP/ARP setup has settled, then hold the
-    // link-down for 2 ticks (~600ms) before restoring link-active.
-    if (++fFirstLinkKickTicks < 2) {
+    // Driven by xdomainTimerFired() every 300ms. When enX is a member of
+    // macOS Thunderbolt Bridge (bridge0), allow 4 ticks (~1.2s) for bridge0
+    // initial link/IP bring-up to settle, then hold link-down for 5 ticks
+    // (~1.5s) so bridge0 + IPConfiguration unambiguously process a full
+    // active -> inactive -> active cycle before restoring link-active.
+    const uint8_t neededTicks = (fFirstLinkKickStage == 1) ? 4U : 5U;
+    if (++fFirstLinkKickTicks < neededTicks) {
         return;
     }
     fFirstLinkKickTicks = 0;
@@ -292,6 +377,7 @@ void TBNetController::kickFirstLinkDownUp() {
         fFirstLinkKickStage = 2;
         IOLog("TBNetController: first link-down kick (down)\n");
     } else if (fFirstLinkKickStage == 2) {
+        applyTsoMtuAndNotify(fInterface, true);
         setLinkStatus(kIONetworkLinkValid | kIONetworkLinkActive,
                       fActiveMedium, 80000000000ULL);
         setProperty("Stage7_FirstLinkKick", "down_up_done");
@@ -392,6 +478,18 @@ void TBNetController::deliverRx(const uint8_t *data, uint32_t len) {
     if (len > fRxMaxLen) {
         fRxMaxLen = len;
     }
+    // Every ThunderboltIP DMA frame is hardware CRC-32C protected by NHI
+    // (Linux tbnet sets CHECKSUM_UNNECESSARY). Report IPv4/TCP checksum
+    // validity matching getChecksumSupport() so macOS/bridge0 skips redundant
+    // software RX checksum verification.
+    if (len >= 34U && data[12] == 0x08 && data[13] == 0x00 && (data[14] >> 4) == 4) {
+        UInt32 validMask = kChecksumIP;
+        uint16_t fragOff = static_cast<uint16_t>(((data[14 + 6] & 0x1f) << 8) | data[14 + 7]);
+        if (data[14 + 9] == 6 && fragOff == 0) {
+            validMask |= kChecksumTCP;
+        }
+        setChecksumResult(m, kChecksumFamilyTCPIP, validMask, validMask);
+    }
     // Third argument (options) MUST be 0: kInputOptionQueuePacket (1) parks
     // every RX packet in IONetworkInterface's input queue.
     fInSubmitRet = fInterface->inputPacket(m, len, 0);
@@ -446,6 +544,11 @@ UInt32 TBNetController::outputPacket(mbuf_t m, void *param) {
     if (mbuf_get_tso_requested(m, &tsoReq, &tsoMss) != 0) {
         tsoReq = 0;
     }
+    mbuf_csum_request_flags_t csumReq = 0;
+    uint32_t csumVal = 0;
+    if (mbuf_get_csum_requested(m, &csumReq, &csumVal) != 0) {
+        csumReq = 0;
+    }
     uint32_t totalLen = 0;
     for (mbuf_t cur = m; cur != nullptr; cur = mbuf_next(cur)) {
         size_t l = mbuf_len(cur);
@@ -456,7 +559,7 @@ UInt32 TBNetController::outputPacket(mbuf_t m, void *param) {
         return kIOReturnOutputSuccess;
     }
     bool tsoOk = false;
-    int ret = fOwner->tbipTransmitMbuf(m, totalLen, tsoReq, &tsoOk);
+    int ret = fOwner->tbipTransmitMbuf(m, totalLen, tsoReq, csumReq, &tsoOk);
     if (tsoReq != 0) {
         if (tsoOk) {
             fTsoPackets++;
@@ -523,10 +626,25 @@ IOReturn TBNetController::setMulticastList(IOEthernetAddress *addrs, UInt32 coun
 
 UInt32 TBNetController::getFeatures() const {
     // Do not wait for the IOBSD resource during start().
-    // Advertise IPv4 TSO so the stack hands us jumbo TCP segments; we update
-    // the IPv4 length/checksum and finalize the TCP checksum over the whole
-    // segment, then encapsulate it unsegmented in a TBIP frame group (Linux
-    // tbnet TSO behavior). v0.9.39 fixed the RX/NAPI Linux-parity bugs that
-    // accompanied the original TSO patch; re-test TSO here.
-    return kIONetworkFeatureNoBSDWait | kIONetworkFeatureTSOIPv4;
+    // Advertise IPv4 TSO + MultiPages (matching bridge0's MULTIPAGES) so the
+    // stack hands us 64 KB jumbo TCP segments directly through bridge0.
+    return kIONetworkFeatureNoBSDWait | kIONetworkFeatureTSOIPv4 | kIONetworkFeatureMultiPages;
+}
+
+IOReturn TBNetController::getChecksumSupport(UInt32 *checksumMask,
+                                             UInt32 checksumFamily,
+                                             bool isOutput) {
+    (void)isOutput;
+    if (!checksumMask) {
+        return kIOReturnBadArgument;
+    }
+    if (checksumFamily == kChecksumFamilyTCPIP) {
+        // Advertise IPv4 + TCP checksum offload so if_bridge's tso_hwassist()
+        // and bridge_finalize_cksum() pass TSO/TCP frames straight through
+        // without double-checksumming in software inside bridge_output().
+        *checksumMask = kChecksumIP | kChecksumTCP;
+        return kIOReturnSuccess;
+    }
+    *checksumMask = 0;
+    return kIOReturnUnsupported;
 }

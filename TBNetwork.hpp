@@ -41,6 +41,9 @@ public:
     IOReturn setPromiscuousMode(bool active) override;
     IOReturn setMulticastList(IOEthernetAddress *addrs, UInt32 count) override;
     UInt32 getFeatures() const override;
+    IOReturn getChecksumSupport(UInt32 *checksumMask,
+                                UInt32 checksumFamily,
+                                bool isOutput) override;
 
     void setMacAddress(const uint8_t mac[6]);
     void setLocation(const char *loc);
@@ -61,6 +64,7 @@ public:
 
 private:
     bool publishMedia();
+    void applyTsoMtuAndNotify(IONetworkInterface *interface, bool forceBridgeRefresh);
 
     OpenUSB4 *fOwner;
     IONetworkInterface *fInterface;
@@ -70,6 +74,7 @@ private:
     bool fLinkUp;
     bool fStarted;
     bool fEnabled;
+    bool fTsoBridgeSynced;
     // v0.9.59 first link-up sustained link-down kick state machine:
     // 0 = idle/done, 1 = armed (waiting before link-down), 2 = link-down
     // (waiting before link-active). fFirstLinkKickDone makes it run once per

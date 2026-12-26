@@ -449,7 +449,9 @@ public:
     void free() override;
     IOReturn setPowerState(unsigned long powerStateOrdinal, IOService *whatDevice) override;
     int  tbipTransmitMbuf(mbuf_t m, uint32_t len,
-                          mbuf_tso_request_flags_t tsoReq, bool *tsoFinalized);
+                          mbuf_tso_request_flags_t tsoReq,
+                          mbuf_csum_request_flags_t csumReq,
+                          bool *tsoFinalized);
     void tbipNetControllerStopping();
     void tbipNetControllerEnabled();
 };

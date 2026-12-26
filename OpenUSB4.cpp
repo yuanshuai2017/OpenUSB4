@@ -3961,8 +3961,13 @@ void OpenUSB4::setRx0InterruptMask(bool enable) {
     if (fInterruptSource) {
         fInterruptSource->enable();
     }
-    // Race-free second drain in case a packet arrived between initial drain and hardware unmask
+    // Race-free second drain in case a packet arrived between initial drain and hardware unmask.
+    // Also drain Ring 1 (TBIP) because reading NHI_REG_RING_NOTIFY_BASE above auto-clears all rings.
     (void)drainRxRing();
+    if (fNetRingStarted) {
+        tbipReclaimTx();
+        (void)tbipPoll(64);
+    }
 }
 
 void OpenUSB4::scheduleWatchdog() {

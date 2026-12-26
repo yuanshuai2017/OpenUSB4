@@ -724,9 +724,13 @@ void OpenUSB4::xdomainSendLinkStatusResponse(uint64_t route, uint8_t seq) {
         return;
     }
     uint32_t val[2] = {0, 0};
-    setRx0InterruptMask(false);
+    if (!fIcmMode) {
+        setRx0InterruptMask(false);
+    }
     bool readOk = cfgRead(0, kUSB4SpacePort, port->lane0Port, port->lane0CapOff, 2, val, 120);
-    setRx0InterruptMask(true);
+    if (!fIcmMode) {
+        setRx0InterruptMask(true);
+    }
     if (!readOk) {
         // Linux: ret && break -> no response sent
         setProperty("Stage7_LinkStatusResp", "read_fail");
@@ -1828,6 +1832,7 @@ static uint16_t tbipTxCsumFold(uint32_t sum) {
 // place in the TX ring slots before the producer doorbell is rung.
 int OpenUSB4::tbipTransmitMbuf(mbuf_t m, uint32_t len,
                                mbuf_tso_request_flags_t tsoReq,
+                               mbuf_csum_request_flags_t csumReq,
                                bool *tsoFinalized) {
     if (tsoFinalized) {
         *tsoFinalized = false;
@@ -1912,23 +1917,28 @@ int OpenUSB4::tbipTransmitMbuf(mbuf_t m, uint32_t len,
         offset += chunk;
     }
 
-    if (tsoReq != 0) {
+    const bool isTsoV4   = (tsoReq & MBUF_TSO_IPV4) != 0;
+    const bool needIpCs  = isTsoV4 || ((csumReq & MBUF_CSUM_REQ_IP) != 0);
+    const bool needTcpCs = isTsoV4 || ((csumReq & MBUF_CSUM_REQ_TCP) != 0);
+    if (needIpCs || needTcpCs) {
         bool ok = false;
-        if (tsoReq & MBUF_TSO_IPV4) {
-            uint8_t *frag0 = fNetTxBufVirt +
-                static_cast<size_t>(firstSlot) * NET_FRAME_SIZE + NET_HDR_SIZE;
-            const uint32_t chunk0 = (len > TBNET_MAX_PAYLOAD_SIZE)
-                ? TBNET_MAX_PAYLOAD_SIZE : len;
-            if (len >= 14U + 20U + 20U && chunk0 >= 14U + 20U + 20U &&
-                frag0[12] == 0x08 && frag0[13] == 0x00) {
-                uint8_t *ip = frag0 + 14;
-                uint32_t ihl = static_cast<uint32_t>(ip[0] & 0x0f) * 4U;
-                uint32_t ipLen = len - 14U;
-                uint16_t fragOff = static_cast<uint16_t>(((ip[6] & 0x1f) << 8) | ip[7]);
-                if ((ip[0] >> 4) == 4 && ihl >= 20U && ihl + 20U <= ipLen &&
-                    ipLen <= 0xffffU && ip[9] == 6 && fragOff == 0) {
+        uint8_t *frag0 = fNetTxBufVirt +
+            static_cast<size_t>(firstSlot) * NET_FRAME_SIZE + NET_HDR_SIZE;
+        const uint32_t chunk0 = (len > TBNET_MAX_PAYLOAD_SIZE)
+            ? TBNET_MAX_PAYLOAD_SIZE : len;
+        if (len >= 14U + 20U && chunk0 >= 14U + 20U &&
+            frag0[12] == 0x08 && frag0[13] == 0x00) {
+            uint8_t *ip = frag0 + 14;
+            uint32_t ihl = static_cast<uint32_t>(ip[0] & 0x0f) * 4U;
+            uint32_t ipLen = len - 14U;
+            uint16_t fragOff = static_cast<uint16_t>(((ip[6] & 0x1f) << 8) | ip[7]);
+            if ((ip[0] >> 4) == 4 && ihl >= 20U && ihl <= ipLen &&
+                14U + ihl <= chunk0 && ipLen <= 0xffffU) {
+                if (isTsoV4) {
                     ip[2] = static_cast<uint8_t>(ipLen >> 8);
                     ip[3] = static_cast<uint8_t>(ipLen & 0xff);
+                }
+                if (needIpCs) {
                     ip[10] = 0;
                     ip[11] = 0;
                     uint32_t sum = 0;
@@ -1938,13 +1948,15 @@ int OpenUSB4::tbipTransmitMbuf(mbuf_t m, uint32_t len,
                     uint16_t ipCsum = static_cast<uint16_t>(~tbipTxCsumFold(sum));
                     ip[10] = static_cast<uint8_t>(ipCsum >> 8);
                     ip[11] = static_cast<uint8_t>(ipCsum & 0xff);
-
+                }
+                if (needTcpCs && ip[9] == 6 && fragOff == 0 &&
+                    ihl + 20U <= ipLen && 14U + ihl + 20U <= chunk0) {
                     const uint32_t tcpOff = 14U + ihl;
                     const uint32_t tcpLen = ipLen - ihl;
                     uint8_t *tcp = frag0 + tcpOff;
                     tcp[16] = 0;
                     tcp[17] = 0;
-                    sum = 0;
+                    uint32_t sum = 0;
                     for (uint32_t j = 0; j < 8U; j += 2U) {
                         sum += (static_cast<uint32_t>(ip[12U + j]) << 8) | ip[13U + j];
                     }
