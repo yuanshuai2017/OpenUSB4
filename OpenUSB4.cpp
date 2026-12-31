@@ -3975,12 +3975,22 @@ void OpenUSB4::enrichIcmDownstreamTbNode(USB4PortSlot *slot) {
         }
     }
 
-    char key[48], diag[144];
+    char key[48], diag[160];
     snprintf(key, sizeof(key), "Stage6_ICM_DS_P%02u", slot->lane0Port);
-    snprintf(diag, sizeof(diag), "cfg=%s vid=0x%04x did=0x%04x rev=0x%02x ver=0x%02x spd=0x%x w=0x%x tries=%u",
-             slot->icmDsCfgVerified ? "ok" : "fallback",
-             slot->icmDsVid, slot->icmDsDid, slot->icmDsRev, slot->icmDsVer,
-             slot->icmDsCurSpeed, slot->icmDsCurWidth, slot->icmDsEnrichRetries);
+    if (slot->icmDsCfgVerified) {
+        snprintf(diag, sizeof(diag),
+                 "cfg=ok vid=0x%04x did=0x%04x rev=0x%02x ver=0x%02x spd=0x%x w=0x%x tries=%u",
+                 slot->icmDsVid, slot->icmDsDid, slot->icmDsRev, slot->icmDsVer,
+                 slot->icmDsCurSpeed, slot->icmDsCurWidth, slot->icmDsEnrichRetries);
+    } else {
+        // The router header has not been read back yet: icmDsVer still carries the
+        // provisional 0x20 USB4 placeholder from the connect event and icmDsRev is 0.
+        // Print neither as if it came from hardware (a TB3 dock is briefly 0x20 here).
+        snprintf(diag, sizeof(diag),
+                 "cfg=fallback vid=0x%04x did=0x%04x rev=? ver=? spd=0x%x w=0x%x tries=%u",
+                 slot->icmDsVid, slot->icmDsDid,
+                 slot->icmDsCurSpeed, slot->icmDsCurWidth, slot->icmDsEnrichRetries);
+    }
     setProperty(key, diag);
 
     publishIcmDownstreamTbNode(slot);
