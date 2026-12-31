@@ -2361,6 +2361,14 @@ void OpenUSB4::icmHandleEvent(const uint32_t *hostWords, uint32_t wordCount) {
                 char dsKey[40];
                 snprintf(dsKey, sizeof(dsKey), "Stage6_ICM_DS_P%02u", slot->lane0Port);
                 setProperty(dsKey, "removed (ICM_Event)");
+                // removeDownstreamTbNode() also tears down the depth-2 chain but
+                // only an explicit depth-2 disconnect event tombstones its key.
+                // Alpine Ridge has no USB4 Depth-2 path; don't create a stray key.
+                if (!ar) {
+                    char ds2Key[40];
+                    snprintf(ds2Key, sizeof(ds2Key), "Stage6_ICM_DS2_P%02u", slot->lane0Port);
+                    setProperty(ds2Key, "removed (ICM_Event)");
+                }
             }
         } else if (!ar && route != 0 && (route >> 8) != 0 && (route >> 16) == 0) {
             USB4PortSlot *slot = findSlotByLanePort(static_cast<uint8_t>(route & 0x3fULL));
