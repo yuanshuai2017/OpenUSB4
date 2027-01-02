@@ -1,8 +1,12 @@
 # 雷电 4 / USB4 线进度状态（H3C MegaBook 14）
 
-> **最后更新**：2026-12-30  
+> **最后更新**：2027-01-02  
 > **适用基线**：macOS 26.7.3 Tahoe（`Darwin 25.6.0`），OpenCore 1.0.8，SMBIOS `MacBookPro16,2`  
 > **说明**：本文件供总仓 `H3C-MegaBook-Hackintosh` 按 `SYNC_GUIDE.md` 读取汇总，本模块未直接修改或推送总仓，也未触碰任何 macOS 系统目录 / AuxKC。
+>
+> **v0.13.0（合入社区 PR #17：独立 Intel Titan Ridge 4C/2C 雷电 3 支持 + 修复 Issue #16 板载控制器 `OpenUSB4BridgePrep` 启动卡死）**：
+> - **独立 Intel Titan Ridge 雷电 3 ICM 支持（PR #17，`@Lonsho`）**：新增独立式 **Titan Ridge 4C（`JHL7540 8086:15eb` / 桥 `15ea` / xHCI `15ec`）** 与 **2C（`JHL7340 8086:15e8` / 桥 `15e7` / xHCI `15e9`）** 平台表、PCI 匹配及 `OpenUSB4BridgePrep` 免 SSDT 注入，复用 `kUSB4PlatDiscrete + kUSB4IcmOpsIcl`（TR 风格 ICM 协议）。已在 ASUS ROG Z490 + ThunderboltEX 3-TR（macOS 26.7.6）实机验证 ICM 握手、系统信息、双机 `bridge0`（iperf3 双向对称聚合 `~16.6 Gbps`）及外设识别（TBU405Pro）。
+> - **修复板载 Maple Ridge / Titan Ridge 笔记本 `OpenUSB4BridgePrep` 启动卡死（Issue #16，`@zenghongfei1`）**：在 [BridgePrep.cpp](BridgePrep.cpp) 新增 `hasAcpiChild(upsb)` 检测，当 UPSB 下已存在原厂 BIOS ACPI 子树（如 ThinkBook 16p `RP25@1a0000 -> PXSX@0 -> TBDU@20000 -> XHCI@0`）时自动跳过 `PCI-Thunderbolt = 1` 注入（`skipped_acpi=1`），避免触发 `IOPCIConfigurator` 的 `kIOPCIRangeFlagMaximizeRoot` 重排同根桥大 BAR 独显（RTX 4060 / `NVRM`）；无 ACPI 子树的台式机雷电扩展卡行为不变；新增 `-openusb4_forcebridge` 排障覆盖开关。已在联想 ThinkBook 16p 2024（板载 Maple Ridge + RTX 4060，macOS 26.7.5）去掉 `-openusb4_nobridge` 实机验证一次通过。
 >
 > **v0.12.1（修复 Tiger Lake 集成 ICM 睡眠/唤醒严重问题 + Maple Ridge / Titan Ridge 雷电 3 热插拔与菊花链修复）**：
 > - **Intel 11 代 Tiger Lake 集成 ICM 睡眠/唤醒与电源树修复**：对照 Linux `icl_nhi_suspend()`，解析 BIOS `_DSD` 的 `WAKE_SUPPORTED` 属性，在空载或 S0ix 睡眠时改发 `ICL_LC_PREPARE_FOR_RESET (0x21)` 并无条件释放 `VS_CAP_22 FORCE_POWER`（bit 1），带外设 S3 且禁用唤醒时改发 `ICL_LC_GO2SX_NO_WAKE (0x03)`（绝不发带唤醒的 `GO2SX 0x02`）；入睡进 D3hot 时显式清除 `PME_En` 并写 1 清除 `PME_Status`，且通过 `enablePCIPowerManagement(D0)` → `D3 | kPCIPMCSPMEDisableInS3` 防止 `IOPCIFamily` 重新打开 `PME_En`；保护 ICM 平台标识 `fIsIcmPlatform` 避免唤醒 `DRIVER_READY` 超时后误降级进 SW CM，唤醒路径改用短超时探测 + `pollTimer` 异步重试彻底消除 23.4s PM 线程卡死；休眠前通过 `fWorkLoop->runAction()` 同步停止定时器/中断并补齐 `fSleeping` 防护；为 `TBNetController` 实现 `registerWithPolicyMaker()` / `setPowerState()` 并修正 `OpenUSB4::start()` 中 `changePowerStateToPriv(1)` / `changePowerStateTo(0)` 顺序，彻底消除开机 `addPowerChild3 not in power plane` 告警与多余的开机睡醒跳变。已在 Tiger Lake 双 NHI（`8086:9a1b` + `8086:9a1d`，`@qqaoshi888`）真机实测通过（入睡 `prepare_reset_ok` / `FORCE_POWER=0` / `PMCSR=0x000b` 无 581ms 超时、整机唤醒 `1.73s` 无 23s 卡死、`bridge0` 正常、零 `addPowerChild3` 告警）。
