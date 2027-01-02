@@ -6,10 +6,10 @@
 // 10000 (before AppleACPIPCI at 5000) and always returns nullptr so
 // AppleACPIPCI owns the host bridge normally. When a discrete Thunderbolt
 // Upstream Switch Port is detected on a slot that does not already carry
-// "PCI-Thunderbolt" in IODeviceTree (gIODTPlane), injects "PCI-Thunderbolt"
-// on UPSB and "PCIHotplugCapable" = 0 on the internal xHCI DSB so macOS
-// IOPCIConfigurator enables native PCIe hot-plug and Bus/MMIO reservation
-// without requiring a board-specific ACPI SSDT.
+// "PCI-Thunderbolt" or an OEM BIOS ACPI switch subtree in IODeviceTree
+// (gIODTPlane), injects "PCI-Thunderbolt" on UPSB and "PCIHotplugCapable" = 0
+// on the internal xHCI DSB so macOS IOPCIConfigurator enables native PCIe
+// hot-plug and Bus/MMIO reservation without requiring a board-specific ACPI SSDT.
 
 #ifndef OPENUSB4_BRIDGE_PREP_HPP
 #define OPENUSB4_BRIDGE_PREP_HPP

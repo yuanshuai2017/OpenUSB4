@@ -103,10 +103,11 @@ OpenUSB4 是面向 Intel 集成雷电 4 / USB4 控制器及独立 Intel Maple Ri
 | `-openusb4_nonet` | 仅关闭雷雳网桥（`bridge0`）虚拟网卡，保留 USB4 PCIe 隧道功能。 |
 | `-openusb4_noe2e` | 关闭 ThunderboltIP 接收环的 NHI 硬件端到端流控（`TBNET_E2E`，默认开启）。 |
 | `-openusb4_nobridge` | 关闭独立 Maple Ridge / Titan Ridge 的开机前 `PCI-Thunderbolt` 自动注入钩子（`OpenUSB4BridgePrep`）。 |
+| `-openusb4_forcebridge` | 即使原厂 BIOS ACPI 已在 UPSB 下声明内部交换桥子树，仍强制执行 `OpenUSB4BridgePrep` 注入（仅用于排障测试）。 |
 
 ## 已知说明
 
-- **独立 Maple Ridge / Titan Ridge 免雷电 SSDT**：`OpenUSB4` 内置纯 IOKit 钩子 `OpenUSB4BridgePrep`，抢在 `AppleACPIPCI` / `IOPCIConfigurator` 启动前自动扫描任意 PCIe 插槽上的独立 Maple Ridge（`8086:1136`/`1133`）与 Titan Ridge（`8086:15ea`/`15e7`）上游交换桥，并向 `IODeviceTree` 自动注入 `PCI-Thunderbolt = 1` 及内部 xHCI 桥的 `PCIHotplugCapable = 0`。台式机雷电扩展卡和板载 Maple Ridge / Titan Ridge **均无需编写雷电 SSDT**（如果你原本装有伪装 Titan Ridge `0x15eb` 的旧雷电 SSDT，直接禁用即可避免苹果官方驱动抢占）；若原厂 BIOS 或既有 SSDT 已配置 `PCI-Thunderbolt`，驱动会自动检测并跳过。
+- **独立 Maple Ridge / Titan Ridge 免雷电 SSDT**：`OpenUSB4` 内置纯 IOKit 钩子 `OpenUSB4BridgePrep`，抢在 `AppleACPIPCI` / `IOPCIConfigurator` 启动前自动扫描任意 PCIe 插槽上的独立 Maple Ridge（`8086:1136`/`1133`）与 Titan Ridge（`8086:15ea`/`15e7`）上游交换桥，并向 `IODeviceTree` 自动注入 `PCI-Thunderbolt = 1` 及内部 xHCI 桥的 `PCIHotplugCapable = 0`。台式机雷电扩展卡和板载 Maple Ridge / Titan Ridge **均无需编写雷电 SSDT**（Maple Ridge 请禁用伪装 Titan Ridge `0x15eb` 的旧 SSDT；原生 Titan Ridge `0x15eb`/`0x15e8` 靠 `IOProbeScore = 1000` 自动抢赢 `AppleThunderboltNHI`，若因其他雷电设备或 SMBIOS 导致 `IOThunderboltFamily.kext` 仍被加载，请在 OpenCore `Kernel → Block` 中屏蔽）；若原厂 BIOS 或既有 SSDT 已配置 `PCI-Thunderbolt`，或板载控制器已在 BIOS ACPI 中完整建模内部交换桥子树（如 `PXSX@0 -> TBDU@20000 -> XHCI@0`），驱动会自动检测并跳过，避免触发 `IOPCIConfigurator` 重排同根桥大 BAR 独显。
 - **Titan Ridge 4C — *Up to 40 Gb/s* 属能力值**：Host Router 上报了完整的 2 × 20 Gb/s 能力（`Speed = 0x0c` / `Width = 0x03`），因此无论实测结果如何，系统信息都会这样显示；本卡双机 `bridge0` 实测吞吐见上表。
 - **独立 Alpine Ridge C（Intel NUC8）雷电 3 ICM**：建议 BIOS 中关闭「Thunderbolt BIOS Assist Mode」并将安全级别设为 `No Security` / `Legacy`。NUC8 板载控制器未插线时默认被 power gate，且强加电后仍处于 cloaked（`0xFFFFFFFF`）状态，需通过 [NUC8 ACPI 补丁](Models/NUC8/README_CN.md) 执行 `TBFP` + OEM `OSUP` 握手（已以 `_OSI("Darwin")` 守卫，不影响 Windows），S0 期间强制上电常驻（空闲功耗约增加 1–2 W，Alpine Ridge 无 AR 专属 RTD3 路径）。Alpine Ridge 依赖 `IOProbeScore = 1000` 抢赢苹果原生 `AppleThunderboltNHI`；如果机器因其他雷电设备或 SMBIOS 已加载 `IOThunderboltFamily.kext`，仍需在 OpenCore `Kernel → Block` 中屏蔽以避免类名冲突。链路上限 `20 Gb/s`（双通道 10 Gb/s/lane），驱动会自动清理 Alpine Ridge PCIe 子树的 `IOPCIEjectable` 属性以消除「推出 USB 控制器」菜单。
 - **Tiger Lake ICM 首次建链空闲延迟**：11 代 Tiger Lake（ICM 固件模式）开机后首次连接雷雳网络，空闲单包 `ping` 约 `5.5 ms`（0% 丢包，有并发流量时约 `0.4 ms` / 满速 `18.3 Gbps`）；物理拔插一次雷电线后空闲延迟稳定在 `~0.5 ms`。12 代及以上 SW CM 平台无此现象。

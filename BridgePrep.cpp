@@ -45,6 +45,7 @@ struct BridgePrepStats {
     uint32_t foundMapleRidge;
     uint32_t injected;
     uint32_t skippedExisting;
+    uint32_t skippedAcpi;
     uint8_t  lastRpDev;
     uint8_t  lastRpFn;
     uint16_t lastUpsbDid;
@@ -164,6 +165,31 @@ static IORegistryEntry *findDTChildByDevFn(IORegistryEntry *parent, uint8_t dev,
     return found;
 }
 
+// Returns true if parent already has any OEM/BIOS ACPI child node in gIODTPlane
+// (e.g. onboard laptop/workstation Maple Ridge/Titan Ridge where BIOS defines
+// PXSX@0 -> TBDU@20000 -> XHCI@0, as opposed to an empty generic PCIe slot stub).
+static bool hasAcpiChild(IORegistryEntry *parent) {
+    if (!parent || !gIODTPlane) {
+        return false;
+    }
+    OSIterator *iter = parent->getChildIterator(gIODTPlane);
+    if (!iter) {
+        return false;
+    }
+    bool found = false;
+    while (IORegistryEntry *child = OSDynamicCast(IORegistryEntry, iter->getNextObject())) {
+        if (child->inPlane(gIOServicePlane)) {
+            continue;
+        }
+        if (child->getProperty("acpi-path") || child->getProperty("acpi-device")) {
+            found = true;
+            break;
+        }
+    }
+    iter->release();
+    return found;
+}
+
 static IORegistryEntry *createDTChild(IORegistryEntry *parent, const char *name,
                                       uint8_t dev, uint8_t fn) {
     if (!parent || !name || !gIODTPlane) {
@@ -232,7 +258,7 @@ static int8_t findMapleRidgeXhciDsb(uint8_t upsbSecBus, uint8_t upsbSubBus) {
 
 static void injectMapleRidgeDT(IORegistryEntry *acpiRoot, const PciHop *path,
                                uint8_t pathLen, uint16_t upsbDid, int8_t xhciDsbDev,
-                               BridgePrepStats *stats) {
+                               bool forceBridge, BridgePrepStats *stats) {
     if (!acpiRoot || !path || pathLen < 2 || !stats) {
         return;
     }
@@ -274,6 +300,22 @@ static void injectMapleRidgeDT(IORegistryEntry *acpiRoot, const PciHop *path,
     uint8_t upsbDev = path[pathLen - 1].dev;
     uint8_t upsbFn  = path[pathLen - 1].fn;
     IORegistryEntry *upsb = findDTChildByDevFn(cur, upsbDev, upsbFn);
+
+    // OEM onboard controllers (e.g. laptops/workstations) already model the
+    // switch's internal subtree under UPSB in BIOS ACPI (such as
+    // PXSX@0 -> TBDU@20000 -> XHCI@0) and pre-size the root port windows.
+    // Injecting PCI-Thunderbolt=1 on such a root port forces macOS
+    // IOPCIConfigurator to maximize the root port (kIOPCIRangeFlagMaximizeRoot)
+    // and relocate sibling bridges under PC00, which can collide with large-BAR
+    // dGPUs (e.g. NVIDIA RTX + NVRM) and hang early boot (Issue #16).
+    if (upsb && !forceBridge && hasAcpiChild(upsb)) {
+        stats->skippedAcpi++;
+        IOLog("OpenUSB4BridgePrep: RP(%02x.%u) UPSB(8086:%04x) already has BIOS ACPI subtree in DT, "
+              "skipping (pass -openusb4_forcebridge to override)\n",
+              path[0].dev, path[0].fn, upsbDid);
+        return;
+    }
+
     if (!upsb) {
         upsb = createDTChild(cur, "UPSB", upsbDev, upsbFn);
         if (!upsb) {
@@ -320,7 +362,8 @@ static void injectMapleRidgeDT(IORegistryEntry *acpiRoot, const PciHop *path,
 
 static void scanBusForMapleRidge(IORegistryEntry *acpiRoot, uint8_t bus,
                                  PciHop *path, uint8_t depth,
-                                 bool *visitedBus, BridgePrepStats *stats) {
+                                 bool *visitedBus, bool forceBridge,
+                                 BridgePrepStats *stats) {
     if (visitedBus[bus] || depth >= kMaxBridgeDepth) {
         return;
     }
@@ -362,14 +405,14 @@ static void scanBusForMapleRidge(IORegistryEntry *acpiRoot, uint8_t bus,
                                ? findMapleRidgeXhciDsb(secBus, subBus)
                                : -1;
                 injectMapleRidgeDT(acpiRoot, path, static_cast<uint8_t>(depth + 1),
-                                   did, xhciDsb, stats);
+                                   did, xhciDsb, forceBridge, stats);
                 continue; // Do not descend below UPSB
             }
 
             if (secBus > bus && secBus <= subBus && (depth + 1U) < kMaxBridgeDepth) {
                 scanBusForMapleRidge(acpiRoot, secBus, path,
                                      static_cast<uint8_t>(depth + 1U),
-                                     visitedBus, stats);
+                                     visitedBus, forceBridge, stats);
             }
         }
     }
@@ -418,23 +461,27 @@ IOService *OpenUSB4BridgePrep::probe(IOService *provider, SInt32 * /*score*/) {
         return nullptr;
     }
 
+    bool forceBridge = PE_parse_boot_argn("-openusb4_forcebridge", &dummy, sizeof(dummy));
+
     bool visitedBus[256] = {};
     PciHop path[kMaxBridgeDepth] = {};
     BridgePrepStats stats = {};
     stats.lastXhciDsb = -1;
 
-    scanBusForMapleRidge(provider, static_cast<uint8_t>(bbn), path, 0, visitedBus, &stats);
+    scanBusForMapleRidge(provider, static_cast<uint8_t>(bbn), path, 0,
+                         visitedBus, forceBridge, &stats);
 
-    char diag[160];
+    char diag[192];
     if (stats.foundMapleRidge == 0) {
         snprintf(diag, sizeof(diag), "ok_no_maple_ridge (pre_pci=1 bbn=%u)",
                  static_cast<unsigned>(bbn));
     } else {
         snprintf(diag, sizeof(diag),
-                 "found=%u injected=%u skipped_existing=%u last_rp=%02x.%u upsb=0x%04x xhci_dsb=%d (pre_pci=1)",
+                 "found=%u injected=%u skipped_existing=%u skipped_acpi=%u last_rp=%02x.%u upsb=0x%04x xhci_dsb=%d (pre_pci=1%s)",
                  stats.foundMapleRidge, stats.injected, stats.skippedExisting,
-                 stats.lastRpDev, stats.lastRpFn, stats.lastUpsbDid,
-                 static_cast<int>(stats.lastXhciDsb));
+                 stats.skippedAcpi, stats.lastRpDev, stats.lastRpFn,
+                 stats.lastUpsbDid, static_cast<int>(stats.lastXhciDsb),
+                 forceBridge ? " force=1" : "");
     }
     provider->setProperty("OpenUSB4_BridgePrep", diag);
 
