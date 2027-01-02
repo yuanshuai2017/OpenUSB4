@@ -1,9 +1,10 @@
 // BridgePrep.hpp - Pre-IOPCIConfigurator DeviceTree preparation for discrete
-// Intel Maple Ridge (JHL8540 8086:1136 / JHL8340 8086:1133) controllers.
+// Intel Maple Ridge (JHL8540 8086:1136 / JHL8340 8086:1133) and Titan Ridge
+// 4C (JHL7540 8086:15ea) / 2C (8086:15e7) controllers.
 //
 // Runs in IOACPIPlatformDevice (PNP0A08/PNP0A03) probe() with IOProbeScore
 // 10000 (before AppleACPIPCI at 5000) and always returns nullptr so
-// AppleACPIPCI owns the host bridge normally. When a discrete Maple Ridge
+// AppleACPIPCI owns the host bridge normally. When a discrete Thunderbolt
 // Upstream Switch Port is detected on a slot that does not already carry
 // "PCI-Thunderbolt" in IODeviceTree (gIODTPlane), injects "PCI-Thunderbolt"
 // on UPSB and "PCIHotplugCapable" = 0 on the internal xHCI DSB so macOS

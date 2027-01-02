@@ -1,5 +1,6 @@
 // BridgePrep.cpp - Pre-IOPCIConfigurator DeviceTree preparation for discrete
-// Intel Maple Ridge (JHL8540 / JHL8340) controllers.
+// Intel Maple Ridge (JHL8540 8086:1136 / JHL8340 8086:1133) and Titan Ridge
+// 4C (JHL7540 8086:15ea) / 2C (8086:15e7) controllers.
 
 #include "BridgePrep.hpp"
 #include "USB4Regs.hpp"
@@ -24,6 +25,14 @@ constexpr uint16_t kMapleRidge4CBridgeDid = 0x1136U;
 constexpr uint16_t kMapleRidge2CBridgeDid = 0x1133U;
 constexpr uint16_t kMapleRidge4CXhciDid   = 0x1138U;
 constexpr uint16_t kMapleRidge2CXhciDid   = 0x1135U;
+
+// Discrete Intel Titan Ridge switch bridges and internal USB xHCI controllers
+// (4C JHL7540: bridge 15ea / xHCI 15ec; 2C: bridge 15e7 / xHCI 15e9).
+// xHCI DIDs cross-checked against Linux drivers/usb/host/xhci-pci.c.
+constexpr uint16_t kTitanRidge4CBridgeDid = 0x15eaU;
+constexpr uint16_t kTitanRidge2CBridgeDid = 0x15e7U;
+constexpr uint16_t kTitanRidge4CXhciDid  = 0x15ecU;
+constexpr uint16_t kTitanRidge2CXhciDid = 0x15e9U;
 
 constexpr uint8_t  kMaxBridgeDepth        = 5U;
 
@@ -212,7 +221,8 @@ static int8_t findMapleRidgeXhciDsb(uint8_t upsbSecBus, uint8_t upsbSubBus) {
         }
         uint32_t classCode = pciCfgRead32(dsbSec, 0, 0, 0x08) >> 8;
         if ((cVid == USB4_PCI_VENDOR_INTEL &&
-             (cDid == kMapleRidge4CXhciDid || cDid == kMapleRidge2CXhciDid)) ||
+             (cDid == kMapleRidge4CXhciDid || cDid == kMapleRidge2CXhciDid ||
+              cDid == kTitanRidge4CXhciDid || cDid == kTitanRidge2CXhciDid)) ||
             classCode == 0x0c0330U) {
             return static_cast<int8_t>(d);
         }
@@ -303,7 +313,7 @@ static void injectMapleRidgeDT(IORegistryEntry *acpiRoot, const PciHop *path,
     }
 
     stats->injected++;
-    IOLog("OpenUSB4BridgePrep: injected PCI-Thunderbolt for Maple Ridge (8086:%04x) "
+    IOLog("OpenUSB4BridgePrep: injected PCI-Thunderbolt for discrete controller (UPSB 8086:%04x) "
           "under RP(%02x.%u), xhci_dsb=%d\n",
           upsbDid, path[0].dev, path[0].fn, static_cast<int>(xhciDsbDev));
 }
@@ -345,7 +355,8 @@ static void scanBusForMapleRidge(IORegistryEntry *acpiRoot, uint8_t bus,
 
             if (depth >= 1 &&
                 vid == USB4_PCI_VENDOR_INTEL &&
-                (did == kMapleRidge4CBridgeDid || did == kMapleRidge2CBridgeDid) &&
+                (did == kMapleRidge4CBridgeDid || did == kMapleRidge2CBridgeDid ||
+                 did == kTitanRidge4CBridgeDid || did == kTitanRidge2CBridgeDid) &&
                 findPciePortType(bus, dev, fn) == 0x5U) {
                 int8_t xhciDsb = (secBus > bus && secBus <= subBus)
                                ? findMapleRidgeXhciDsb(secBus, subBus)

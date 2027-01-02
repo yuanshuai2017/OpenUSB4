@@ -5,8 +5,8 @@
 #include <stddef.h>
 
 // Intel Thunderbolt 3 / Thunderbolt 4 / USB4 NHI & TRP platform table
-// (integrated SW CM/ICM + discrete Maple Ridge / Alpine Ridge C ICM)
-// Verified against Linux drivers/thunderbolt/nhi.h, pci.c, icm.c, coreboot pci_ids.h, and pci.ids.
+// (integrated SW CM/ICM + discrete Maple Ridge / Alpine Ridge C / Titan Ridge ICM)
+// Verified against Linux drivers/thunderbolt/nhi.h, pci.c, icm.c, drivers/usb/host/xhci-pci.c, coreboot pci_ids.h, and pci.ids.
 // Note: 10th Gen Ice Lake (8a17/8a0d) is intentionally excluded because Apple's native
 // IOThunderboltFamily.kext already supports those controllers.
 #define USB4_PCI_VENDOR_INTEL       0x8086
@@ -39,6 +39,14 @@ static constexpr USB4PlatformEntry kUSB4PlatformTable[] = {
       "Intel Alpine Ridge C 2C Thunderbolt 3 Host Router" },
     { USB4_PCI_VENDOR_INTEL, 0x15d2, 0x15d3, 0x15d3, 0x15d3, kUSB4PlatDiscrete, kUSB4IcmOpsAlpineRidge,
       "Intel Alpine Ridge C 4C Thunderbolt 3 Host Router" },
+
+    // Discrete Intel Titan Ridge Thunderbolt 3 ICM (4C JHL7540 15eb/15ea; 2C 15e8/15e7, e.g. ASUS ThunderboltEX 3-TR).
+    // Titan Ridge introduced the TR-style ICM packet layout later adopted by Ice Lake/Tiger Lake, so
+    // it shares the ICL/Maple Ridge discrete ICM path (kUSB4IcmOpsIcl), not the FR/AR-style path.
+    { USB4_PCI_VENDOR_INTEL, 0x15e8, 0x15e7, 0x15e7, 0x15e7, kUSB4PlatDiscrete, kUSB4IcmOpsIcl,
+      "Intel Titan Ridge 2C Thunderbolt 3 Host Router" },
+    { USB4_PCI_VENDOR_INTEL, 0x15eb, 0x15ea, 0x15ea, 0x15ea, kUSB4PlatDiscrete, kUSB4IcmOpsIcl,
+      "Intel Titan Ridge 4C Thunderbolt 3 Host Router" },
 
     // Tiger Lake (11th Gen)
     { USB4_PCI_VENDOR_INTEL, 0x9a1b, 0x9a23, 0x9a25, 0x0000, 0, kUSB4IcmOpsIcl, "Tiger Lake USB4 Host Router" },
