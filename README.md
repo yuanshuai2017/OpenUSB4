@@ -1,6 +1,6 @@
 <h1 align="center">OpenUSB4</h1>
 
-<p align="center"><b>Native macOS Thunderbolt 3 / 4 / USB4 driver for Intel integrated &amp; discrete Maple Ridge / Alpine Ridge C / Titan Ridge controllers</b><br>macOS 15 Sequoia &amp; 26 Tahoe · 40 Gb/s PCIe · Native Thunderbolt Bridge · S0ix · Intel 11th Gen to Core Ultra + JHL8540/JHL8340 + JHL6340/JHL6540 + JHL7540/JHL7340</p>
+<p align="center"><b>Native macOS Thunderbolt 3 / 4 &amp; USB4 driver for Intel integrated and discrete controllers</b><br>macOS 15 Sequoia &amp; 26 Tahoe · 40 Gb/s PCIe · Native Thunderbolt Bridge · S0ix Sleep</p>
 
 <p align="center"><a href="https://github.com/yuanshuai2017/OpenUSB4/releases/latest"><img src="https://img.shields.io/github/v/release/yuanshuai2017/OpenUSB4?label=release"></a> <img src="https://img.shields.io/badge/macOS-15%20%26%2026-blue"> <img src="https://img.shields.io/badge/arch-x86__64-lightgrey"> <img src="https://img.shields.io/badge/license-BSD--3--Clause-green"></p>
 
@@ -10,9 +10,9 @@ If it works for you, a ⭐ on [GitHub](https://github.com/yuanshuai2017/OpenUSB4
 
 ---
 
-OpenUSB4 is a native macOS Software Connection Manager (SW CM) and Firmware ICM kernel driver for Intel integrated Thunderbolt 4 / USB4 controllers and discrete Intel Maple Ridge (`JHL8540` / `JHL8340`), Alpine Ridge C (`JHL6340` / `JHL6540`) &amp; Titan Ridge 4C (`JHL7540`) controllers. On integrated platforms and discrete Maple Ridge / Titan Ridge no DSDT or `SSDT-XOSI` edits are required — it negotiates ACPI `_PS0`/`_OSC`, establishes 40 Gb/s dual-lane PCIe tunnels, publishes native System Information topology (including read-only USB4 DROM vendor/model details), and registers macOS's built-in Thunderbolt Bridge (`bridge0`).
+OpenUSB4 is a native macOS kernel driver (supporting both SW CM and Firmware ICM) for Intel 11th Gen–Core Ultra integrated Thunderbolt 4 / USB4 controllers and discrete Intel Thunderbolt 3 / 4 controllers (see the table below for supported PCI IDs). On most platforms it works out of the box with no DSDT or `SSDT-XOSI` edits, providing 40 Gb/s PCIe tunneling, native System Information reporting, and macOS's built-in Thunderbolt Bridge (`bridge0`).
 
-**Intel NUC8 (Alpine Ridge C TB3 ICM)**: the onboard controller is power-gated when no cable is attached, so it needs a small set of OpenCore ACPI patches to force power and run the OEM `OSUP` handshake before PCI enumeration. See [Models/NUC8/README.md](Models/NUC8/README.md) (English) / [Models/NUC8/README_CN.md](Models/NUC8/README_CN.md) (中文) for the complete, verified setup.
+**Intel NUC8 (Alpine Ridge C)**: requires the companion OpenCore ACPI patches to wake the power-gated controller before PCI enumeration — see [Models/NUC8/README.md](Models/NUC8/README.md) ([中文](Models/NUC8/README_CN.md)).
 
 ## What works
 
@@ -47,13 +47,13 @@ Measured on an H3C MegaBook 14 (Lunar Lake Core Ultra 5 228V, macOS 26.7.3, `ASM
 | **Arrow Lake-S/H & Meteor Lake-P/H** | `7ec2`, `7ec3` | `7ec4`, `7ec5`, `7ec6`, `7ec7` | ✅ Verified (`7ec2`, Z890 / B860G, 265K / 270K Plus, macOS 15 & 26) |
 | **Alder Lake** (12th Gen) | `463e`, `466d` | `466e`, `463f`, `462f`, `461f` | ✅ Verified (`463e`, Y9000X / ROG M16 2022, macOS 26) |
 | **Tiger Lake** (11th Gen UP3/UP4/H) | `9a1b`, `9a1d`, `9a1f`, `9a21` | `9a23`–`9a29`, `9a2b`–`9a31` | ✅ Verified (`9a1b`/`9a1d` PR #4; `9a1f` Issue #5; MateBook E / X1C9 / Precision 7560) |
-| **Maple Ridge 4C** (Discrete JHL8540) | `1137` | Firmware ICM (`1136` bridge) | ✅ Verified (ZBook Fury 16 G9 / MSI Z590 / MEG Z690I, macOS 15 & 26, Issue #6) |
-| **Maple Ridge 2C** (Discrete JHL8340) | `1134` | Firmware ICM (`1133` bridge) | 🧪 Built-in (awaiting test) |
+| **Maple Ridge 4C** (Discrete JHL8540) | `1137` | Firmware ICM (`1136` bridge) | ✅ Verified (ZBook Fury 16 G9 / MSI Z590 / MEG Z690I / ThinkBook 16p, macOS 15 & 26, Issues #6, #16) |
+| **Maple Ridge 2C** (Discrete JHL8340) | `1134` | Firmware ICM (`1133` bridge) | ✅ Bring-up verified (ROG Strix G16 G614JVR, macOS 26.7.5, Issue #14) |
 | **Alpine Ridge C** (Discrete JHL6340 2C / JHL6540 4C, TB3 ICM) | `15d9`, `15d2` | Firmware ICM (`15da`, `15d3` bridges) | ✅ Verified (`15d9`, Intel NUC8i5BEK, macOS 15.8.2, ICM + `bridge0` `16.2 / 19.1 Gbps`, PR #7 — [NUC8 setup guide](Models/NUC8/README.md)) |
 | **Titan Ridge 4C** (Discrete JHL7540, TB3 ICM, e.g. ASUS ThunderboltEX 3-TR) | `15eb` | Firmware ICM (`15ea` bridges; `15ec` xHCI) | 🧪 Bring-up verified (ASUS ROG Z490, macOS 26.7.6, ICM + System Info + dual-host `bridge0`; peripherals recognized, throughput / DP / wake pending) |
 | **Titan Ridge 2C** (Discrete JHL7340, TB3 ICM) | `15e8` | Firmware ICM (`15e7` bridge) | 🧪 Built-in (awaiting test) |
 | **Meteor Lake-M** | `7eb2` | `7eb4`, `7eb5` | 🧪 Built-in (awaiting test) |
-| **Raptor Lake** (13th/14th Gen) | `a73e`, `a76d` | `a76e`, `a73f`, `a72f`, `a71f` | 🧪 Built-in (awaiting test) |
+| **Raptor Lake** (13th/14th Gen) | `a73e`, `a76d` | `a76e`, `a73f`, `a72f`, `a71f` | ✅ Bring-up verified (`a73e`/`a76d`, ThinkPad X1 Nano 2023, Issue #13) |
 | **Panther Lake-M/P** (Core Ultra Series 3) | `e333`, `e334`, `e433`, `e434` | `e34e`/`e34f`/`e360`/`e337`, `e44e`/`e44f`/`e460`/`e437` | 🧪 Built-in (awaiting test) |
 
 <details>
@@ -82,6 +82,9 @@ Measured on an H3C MegaBook 14 (Lunar Lake Core Ultra 5 228V, macOS 26.7.3, `ASM
 | Lenovo ThinkPad X1 Carbon Gen 9 | i5-1135G7 (Tiger Lake-U, dual NHI) | — | Dual Thunderbolt/USB4 buses (`Bus 0` & `Bus 1`) in System Info (PCBeta) |
 | Dell Precision 7560 | 11th Gen Tiger Lake-H | — | Dual-port 40 Gb/s bus + hardware UID in System Info (PCBeta) |
 | ASUS ROG Z490 + ThunderboltEX 3-TR | i9-10900K + Titan Ridge 4C JHL7540 (`15eb`) | 26.7.6 | ICM handshake, System Info topology, dual-host `bridge0` (iperf3 multi-stream aggregate ~16.6 Gbps, bidirectional); external TB peripheral recognized (TBU405Pro NVMe enclosure; an LG UltraFine 5K was enumerated in a community report on another host); NVMe throughput, DP video output & sleep/wake reconnect still pending (PR #17) |
+| Lenovo ThinkBook 16p 2024 | Intel + onboard Maple Ridge 4C (`1137`) + RTX 4060 | 26.7.5 | `OpenUSB4BridgePrep` OEM ACPI skip (`skipped_acpi=1`), `Stage1..Stage7` & `bridge0` clean boot without `-openusb4_nobridge` (Issue #16) |
+| ASUS ROG Strix G16 (G614JVR) | i9-14900HX + onboard Maple Ridge 2C JHL8340 (`1134`) | 26.7.5 | 40 Gb/s bus + hardware UID in System Info, `8086:1135` xHCI active (Issue #14) |
+| Lenovo ThinkPad X1 Nano 2023 | i7-1360P (Raptor Lake, dual NHI `a73e`/`a76d`) | — | Dual SW CM host routers (`Stage2` ok), System Info published, `bridge0` started (Issue #13) |
 
 </details>
 
@@ -107,12 +110,12 @@ Not supported yet: **10th Gen Ice Lake** (`8a17`/`8a0d`, excluded because Apple'
 
 ## Known notes
 
-- **Discrete Maple Ridge / Titan Ridge — zero Thunderbolt SSDT**: `OpenUSB4` includes a pure-IOKit pre-`IOPCIConfigurator` hook (`OpenUSB4BridgePrep`) that automatically locates discrete Maple Ridge (`8086:1136`/`1133`) and Titan Ridge (`8086:15ea`/`15e7`) upstream switches on any PCIe slot and injects `PCI-Thunderbolt = 1` (plus `PCIHotplugCapable = 0` on the internal xHCI bridge) into `IODeviceTree` before `AppleACPIPCI` starts. Desktop add-in cards and onboard Maple Ridge / Titan Ridge controllers work with **no Thunderbolt SSDT** (for Maple Ridge, disable any legacy Titan Ridge `0x15eb` spoof SSDT; for native Titan Ridge `0x15eb`/`0x15e8`, `IOProbeScore = 1000` wins over `AppleThunderboltNHI`, and if `IOThunderboltFamily.kext` still loads due to other Thunderbolt devices or SMBIOS, block it in OpenCore `Kernel → Block`). Existing BIOS/SSDT `PCI-Thunderbolt` configurations and OEM onboard controllers whose BIOS ACPI already models the internal switch subtree (e.g. `PXSX@0 -> TBDU@20000 -> XHCI@0`) are automatically detected and left untouched so `IOPCIConfigurator` does not relocate sibling root ports / large-BAR dGPUs.
-- **Titan Ridge 4C — *Up to 40 Gb/s* is a capability value**: the Host Router advertises the full 2 × 20 Gb/s (`Speed = 0x0c` / `Width = 0x03`), so System Information shows it regardless of measured results; measured dual-host `bridge0` throughput is ~`16.6 Gbps` aggregate (iperf3 multi-stream, see the machine table).
-- **Discrete Alpine Ridge C (Intel NUC8) TB3 ICM**: In BIOS, disable "Thunderbolt BIOS Assist Mode" and set Security Level to `No Security` / `Legacy`. On NUC8, the onboard controller is power-gated by default and stays cloaked (`0xFFFFFFFF`) until `TBFP` + OEM `OSUP` handshake runs via the [NUC8 ACPI patches](Models/NUC8/README.md) (guarded with `_OSI("Darwin")` so Windows is unaffected); force power remains asserted in S0 (~1–2 W idle) because Alpine Ridge has no AR-specific RTD3/D3 path. OpenUSB4 relies on `IOProbeScore = 1000` to win over Apple's native `AppleThunderboltNHI` on `0x15d9`/`0x15d2`; if your machine still loads `IOThunderboltFamily.kext` due to other Thunderbolt devices or SMBIOS, block it in OpenCore `Kernel → Block` to avoid class-name conflicts. Link speed is `20 Gb/s` (2 × 10 Gb/s), and the driver strips `IOPCIEjectable` across the Alpine Ridge PCIe subtree automatically so no "Eject USB controller" menu appears.
-- **Tiger Lake ICM first-link idle ping**: On 11th Gen Tiger Lake (ICM firmware), the first link after boot sees ~`5.5 ms` idle ping (0% loss; drops to ~`0.4 ms` under load / `18.3 Gbps`). Replugging the cable once brings idle ping down to ~`0.5 ms`. SW CM platforms (12th Gen+) are unaffected.
-- **NullMoth NVIDIA driver compatibility**: When an NVIDIA dGPU shares the `PC00` root bridge with Thunderbolt, `IOPCIFamily` bridge reconfiguration on hot-plug/wake can trigger a NullMoth CE hang ([nullmoth/nvidia-macos-driver#769](https://github.com/nullmoth/nvidia-macos-driver/issues/769)).
-- **ExpressCard menu bar icon**: on platforms other than NUC8, macOS may show the native ExpressCard eject icon when a hot-pluggable PCIe NVMe is attached; hold `⌘` and drag it off the menu bar to hide it.
+- **Discrete Maple Ridge / Titan Ridge (no Thunderbolt SSDT needed)**: `OpenUSB4BridgePrep` automatically injects `PCI-Thunderbolt` for unconfigured desktop cards and skips slots that already have a BIOS/SSDT Thunderbolt subtree. Disable any legacy Titan Ridge spoof SSDT; if macOS still loads `IOThunderboltFamily.kext`, block it in OpenCore `Kernel → Block`.
+- **Intel NUC8 (Alpine Ridge C)**: Disable *Thunderbolt BIOS Assist Mode* and set Security Level to `No Security` / `Legacy` in BIOS, then apply the [NUC8 ACPI patches](Models/NUC8/README.md) (macOS-only; keeps the chip powered in S0 at ~1–2 W idle). Block `IOThunderboltFamily.kext` if loaded.
+- **Tiger Lake first-link ping**: On 11th Gen Tiger Lake (ICM), the first `bridge0` link after boot has ~`5.5 ms` idle ping (0% loss; `~0.4 ms` under load / `18.3 Gbps`). Replugging once brings idle ping down to `~0.5 ms`.
+- **Titan Ridge 40 Gb/s label**: System Information shows the controller's *Up to 40 Gb/s* link capability; measured dual-host `bridge0` throughput is ~`16.6 Gbps` aggregate (iperf3).
+- **NullMoth NVIDIA driver**: Hot-plug or wake bridge reconfiguration on a shared `PC00` root bridge may trigger a NullMoth CE hang ([nullmoth/nvidia-macos-driver#769](https://github.com/nullmoth/nvidia-macos-driver/issues/769)).
+- **ExpressCard menu icon**: macOS may show a native ExpressCard eject icon when a hot-pluggable PCIe NVMe is attached; hold `⌘` and drag it off the menu bar to hide it.
 
 ## Reporting a problem
 
@@ -135,13 +138,16 @@ The built kext is placed at `build/OpenUSB4.kext`. To add a new Intel integrated
 
 ## Credits
 
+- [@Lonsho](https://github.com/Lonsho) — Discrete Intel Titan Ridge 4C (`JHL7540 8086:15eb`) / 2C (`8086:15e8`) TB3 ICM & `BridgePrep` support and `~16.6 Gbps` `bridge0` verification (PR #17)
 - [@jzrodriguez98](https://github.com/jzrodriguez98) (`jlrycm`) — Discrete Intel Maple Ridge (`8086:1137`) real-hardware bring-up on MSI Z590, Depth-1/Depth-2 read-only probing & event fixes, USB4 DROM & DP-in verification
 - [@hongyizhuangyuan](https://github.com/hongyizhuangyuan) — HP ZBook Fury 16 G9 (Alder Lake-HX + onboard Maple Ridge `8086:1137`) verification including 4× Sleep/Wake & zero-SSDT testing (Issue #6)
-- [@FakeSMC](https://github.com/FakeSMC) — MSI MEG Z690I UNIFY (onboard Maple Ridge `8086:1137`) + TB3 dock hot-plug & `bridge0` verification (Issue #6)
-- [@qqaoshi888](https://github.com/qqaoshi888) — Tiger Lake firmware ICM support, ThunderboltIP networking ported from Linux & dual-host `18.3 Gbps` `bridge0` verification (PR #4); Intel NUC8 discrete Alpine Ridge C (`8086:15d9`/`15d2`) TB3 ICM support, ACPI patches & `16.2 / 19.1 Gbps` `bridge0` verification (PR #7)
+- [@FakeSMC](https://github.com/FakeSMC) — MSI MEG Z690I UNIFY (onboard Maple Ridge `8086:1137`) + TB3 dock / Depth-2 daisy-chain hot-plug & `bridge0` verification (Issue #6); Stage6 disconnect diagnostic tombstones & fallback cleanup (PR #15)
+- [@zenghongfei1](https://github.com/zenghongfei1) — Lenovo ThinkBook 16p 2024 (onboard Maple Ridge `8086:1137` + RTX 4060) `OpenUSB4BridgePrep` OEM ACPI subtree diagnosis & fix verification (Issue #16)
+- [@qqaoshi888](https://github.com/qqaoshi888) — Tiger Lake firmware ICM support, ThunderboltIP networking ported from Linux & dual-host `18.3 Gbps` `bridge0` verification (PR #4); Intel NUC8 discrete Alpine Ridge C (`8086:15d9`/`15d2`) TB3 ICM support, ACPI patches & `16.2 / 19.1 Gbps` `bridge0` verification (PR #7); Tiger Lake S3 sleep/wake testing (`v0.12.1`)
 - [@daliansky](https://github.com/daliansky) — Arrow Lake-S (Z890) verification, `-fno-use-cxa-atexit` macOS 15 prelink fix, TX IRQ cleanup, and downstream HotPlug `NOTIFY_ACK` storm fix (PR #2)
 - [@bmwisbmw](https://github.com/bmwisbmw) — 12th Gen Alder Lake (`8086:463e`) verification and NullMoth compatibility investigation (Issue #1)
 - [@yimaochem](https://github.com/yimaochem) — Tiger Lake-H (`8086:9a1f`) ICM & native `bridge0` verification (Issue #5)
+- [@Mochen-wu](https://github.com/Mochen-wu) & [@smp4-163](https://github.com/smp4-163) — Maple Ridge 2C (`8086:1134`, Issue #14) & Raptor Lake dual-NHI (`a73e`/`a76d`, Issue #13) real-hardware bring-up reports
 - Linux `drivers/thunderbolt` & `thunderbolt-net` — protocol and hardware register reference
 
 ## License
